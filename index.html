@@ -259,78 +259,62 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;
 .toast.is-on{opacity:1;visibility:visible}
 .toast[data-warn="1"]{border-color:rgba(255,107,107,.4);color:#FFD5D5}
 
-/* ═══════ 液态玻璃导航（纯 CSS，无 WebGL）═══════ */
-.glass-dock{
-  position:fixed;left:0;right:0;bottom:22px;margin:0 auto;
-  height:62px;width:380px;
-  z-index:90;-webkit-tap-highlight-color:transparent;
-  -webkit-transition:opacity .32s ease;transition:opacity .32s ease;
-  outline:none;
+/* ═══════ 悬浮胶囊导航（普通样式，无液态玻璃）═══════ */
+.tabbar{
+  position:fixed;left:0;right:0;bottom:18px;z-index:90;
+  display:flex;justify-content:center;
+  pointer-events:none;
+  -webkit-transition:opacity .32s ease,visibility .32s ease;
+          transition:opacity .32s ease,visibility .32s ease;
 }
-.dock__glass{
-  position:absolute;left:0;top:0;width:100%;height:100%;
-  border-radius:31px;
-  background:rgba(16,18,26,.86);
-  border:1px solid rgba(255,255,255,.10);
-  box-shadow:0 18px 40px -18px rgba(0,0,0,.9),
-             0 1px 0 rgba(255,255,255,.10) inset,
-             0 -1px 0 rgba(0,0,0,.45) inset;
+.tabbar__pill{
+  pointer-events:auto;position:relative;box-sizing:border-box;
+  padding:6px;
+  background:rgba(19,21,29,.94);
+  border:1px solid rgba(255,255,255,.09);
+  border-radius:999px;
+  box-shadow:0 16px 36px -16px rgba(0,0,0,.92),
+             0 1px 0 rgba(255,255,255,.07) inset;
 }
-@supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){
-  .dock__glass{
-    background:rgba(255,255,255,.055);
-    -webkit-backdrop-filter:blur(16px) saturate(150%);
-            backdrop-filter:blur(16px) saturate(150%);
-  }
+.tabbar__ind{
+  position:absolute;top:6px;bottom:6px;left:6px;
+  border-radius:999px;background:rgba(255,255,255,.075);
+  box-shadow:0 1px 0 rgba(255,255,255,.10) inset;
+  pointer-events:none;
+  -webkit-transition:-webkit-transform .26s cubic-bezier(.22,.61,.36,1),opacity .18s ease;
+          transition:transform .26s cubic-bezier(.22,.61,.36,1),opacity .18s ease;
 }
-.dock__sheen{
-  position:absolute;left:0;top:0;width:100%;height:100%;
-  border-radius:31px;pointer-events:none;
-  background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,0) 45%,rgba(0,0,0,.18) 100%);
+.tabbar__slots{position:relative;z-index:1;display:flex}
+.tabbar__slot{
+  flex:1;min-width:0;height:52px;padding:0;margin:0;
+  border:0;background:none;cursor:pointer;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  border-radius:14px;
+  -webkit-tap-highlight-color:transparent;
 }
-.dock__glow{
-  position:absolute;left:0;top:0;width:100%;height:100%;
-  border-radius:31px;pointer-events:none;opacity:0;
-  -webkit-transition:opacity .25s ease;transition:opacity .25s ease;
+.tabbar__cv{
+  display:block;width:24px;height:24px;pointer-events:none;
+  -webkit-transition:-webkit-transform .16s ease;transition:transform .16s ease;
 }
-.dock__glow.is-on{opacity:1}
+.tabbar__slot:active .tabbar__cv{-webkit-transform:scale(.92);transform:scale(.92)}
+.tabbar__label{
+  display:block;
+  font:400 10.5px "PingFang SC","Microsoft YaHei",sans-serif;
+  color:#A9ADB8;margin-top:3px;letter-spacing:.02em;
+  -webkit-transition:color .2s ease;transition:color .2s ease;
+}
+.tabbar__slot.is-on .tabbar__label{color:#25E0A0;font-weight:700}
+.tabbar__slot:focus{outline:none;box-shadow:0 0 0 2px rgba(37,224,160,.35) inset}
+.tabbar__plus{
+  position:relative;display:block;width:46px;height:30px;border-radius:999px;
+  background:#25E0A0;
+  box-shadow:0 6px 16px -6px rgba(37,224,160,.8);
+}
+.tabbar__plus i,.tabbar__plus b{position:absolute;display:block;background:#06231A;border-radius:2px}
+.tabbar__plus i{left:14px;top:13.5px;width:18px;height:3px}
+.tabbar__plus b{left:21.5px;top:6px;width:3px;height:18px}
 
-.dock__slots{position:absolute;left:0;top:0;width:100%;height:100%;display:flex}
-.dock__slot{position:relative;flex:1;height:100%}
-.dock__cv{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
-.dock__cv--on{opacity:0}
-.dock__plus{
-  position:absolute;left:50%;top:50%;width:52px;height:34px;
-  margin-left:-26px;margin-top:-17px;border-radius:17px;
-  background:#25E0A0;box-shadow:0 6px 16px -6px rgba(37,224,160,.8);
-}
-.dock__plus i,.dock__plus b{position:absolute;background:#06231A;display:block}
-.dock__plus i{left:18px;top:15px;width:16px;height:3.2px;border-radius:2px}
-.dock__plus b{left:24.4px;top:8.8px;width:3.2px;height:16px;border-radius:2px}
-
-/* 透镜：放大镜 + 高光（缩放会放大 backdrop，即真实折射感） */
-.dock__lens{
-  position:absolute;left:0;top:6px;width:64px;height:50px;
-  border-radius:25px;pointer-events:none;
-  background:radial-gradient(circle at 30% 20%,rgba(255,255,255,.22),rgba(255,255,255,.02) 60%,rgba(0,0,0,.12) 100%);
-  border:1px solid rgba(255,255,255,.16);
-  box-shadow:0 1px 0 rgba(255,255,255,.28) inset,
-             0 -8px 14px -8px rgba(0,0,0,.55) inset,
-             0 6px 16px -8px rgba(0,0,0,.7);
-  -webkit-transform-origin:50% 50%;transform-origin:50% 50%;
-  -webkit-backface-visibility:hidden;backface-visibility:hidden;
-}
-@supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){
-  .dock__lens{
-    -webkit-backdrop-filter:blur(1px) saturate(140%) brightness(1.07);
-            backdrop-filter:blur(1px) saturate(140%) brightness(1.07);
-  }
-}
-.glass-dock:focus .dock__glass{border-color:rgba(37,224,160,.6);
-  box-shadow:0 18px 40px -18px rgba(0,0,0,.9),0 0 0 2px rgba(37,224,160,.35)}
-
-/* 降级与适配 */
-@media (max-width:400px){ .glass-dock{width:calc(100% - 28px)} }
+/* 适配与降级 */
 @media (max-width:340px){ .glass-shell{padding-left:12px;padding-right:12px} }
 @media (prefers-reduced-motion: reduce){
   *{-webkit-animation-duration:.001ms!important;animation-duration:.001ms!important;
@@ -629,11 +613,9 @@ var DB = {
   save: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 };
 
-/* ════════════════ 1. 加密层（已修复）════════════════
- * 原问题：deriveKey 用 extractable=false，随后 digestOf 调 exportKey
- *         必抛 InvalidAccessError → 被误报为「派生失败」。
- * 现方案：deriveBits 取原始比特 → importKey(extractable=true)。
- *         既不需要 exportKey，老内核对 deriveBits 的支持也更全。
+/* ════════════════ 1. 加密层 ════════════════
+ * deriveBits 取原始比特 → importKey(extractable=true)。
+ * 摘要直接对 raw 做 SHA-256，完全不需要 exportKey。
  ════════════════════════════════════════════════════════ */
 function subtle() {
   var c = window.crypto;
@@ -644,7 +626,6 @@ function subtle() {
 var KDF_ITER = 150000;      // 低端机可降到 60000
 var ROOM_ITER = 90000;
 
-/* 错误映射：报错直接给出可执行的原因 */
 function cryptoErr(e) {
   var n = (e && e.name) || "";
   var m = (e && e.message) || String(e);
@@ -675,9 +656,6 @@ function importAES(raw) {
   var s = subtle();
   return s.importKey("raw", raw, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
 }
-function deriveKey(material, salt, iter) {
-  return deriveRaw(material, salt, iter).then(importAES);
-}
 function digestOf(key) {
   var s = subtle();
   return s.exportKey("raw", key)
@@ -696,7 +674,8 @@ function open(key, box) {
     .then(function (buf) { return utf8dec(new Uint8Array(buf)); });
 }
 function roomKey(id, pass) {
-  return deriveKey("room:" + id + "|" + (pass || ""), "nc-room:" + id, ROOM_ITER);
+  return deriveRaw("room:" + id + "|" + (pass || ""), "nc-room:" + id, ROOM_ITER)
+    .then(importAES);
 }
 
 /* 内核能力自检：控制台执行 __ncProbe().then(function(r){console.log(r)}) */
@@ -1028,9 +1007,9 @@ function show(key) {
   else if (key === "discover") renderPublic();
   else if (key === "me") renderMe();
   else if (key === "chat") schedule();
-  if (Dock.inst) {
+  if (Tabbar.inst) {
     var i = VIEW_KEYS.indexOf(key);
-    if (i >= 0 && i !== 2) Dock.inst.setActive(i, true);
+    if (i >= 0 && i !== 2) Tabbar.inst.setActive(i, true);
   }
 }
 
@@ -1052,7 +1031,6 @@ function auth(mode) {
   deriveRaw(pass, "nc-account:" + name, KDF_ITER)
     .then(function (bits) {
       var raw = new Uint8Array(bits);
-      // 摘要直接来自原始比特，不再需要 exportKey
       return subtle().digest("SHA-256", raw).then(function (buf) {
         return { raw: raw, verifier: hex(new Uint8Array(buf)) };
       });
@@ -1077,7 +1055,7 @@ function auth(mode) {
 }
 function enter() {
   addClass($("#gate"), "is-hidden");
-  if (Dock.inst) Dock.inst.show();
+  if (Tabbar.inst) Tabbar.inst.show();
   show("chat");
   var last = DB.load("nc:lastRoom", null);
   if (last && last.id) joinRoom(last.id, last.pass);
@@ -1260,7 +1238,6 @@ function send() {
 
   seal(App.roomKey, text)
     .then(function (box) {
-      // 先乐观渲染，拿到服务端 id 后回填 data-mid，焚毁才能定位到这条消息
       var el = pushMsg({ from: App.user, ts: Date.now(), box: box }, text);
       return Api.call("/send", { token: App.token, roomId: App.room.id, box: box })
         .then(function (res) {
@@ -1332,19 +1309,15 @@ function loadAdmin() {
   });
 }
 
-/* ════════════════ 10. 液态玻璃导航（纯 CSS）════════════════ */
-var Dock = (function () {
+/* ════════════════ 10. 悬浮胶囊导航 ════════════════
+ * 纯 CSS：静态胶囊 + 滑动指示条。无 rAF、无弹簧、无 backdrop-filter。
+ ════════════════════════════════════════════════════════ */
+var Tabbar = (function () {
   var SLOTS = 5, PLUS = 2;
   var LABELS = ["会话", "房间", "", "发现", "我的"];
   var GREEN = "#25E0A0";
   var FONT = "'PingFang SC','Microsoft YaHei',sans-serif";
-  var LENS_BASE_W = 64, LENS_BASE_H = 50;
-
-  var DEF = { selW: 64, selH: 50, lensW: 96, lensH: 84,
-    followStiff: 180, followDamp: .90, stiff: 48, damp: .82,
-    lensInK: 120, lensOutK: 90, lensDamp: .82, iconRate: 5,
-    velDecay: 9, stretch: .00034, maxW: 380, bottom: 22, height: 62 };
-  var RM = { followDamp: 1, stiff: 90, damp: 1, lensDamp: 1, stretch: 0 };
+  var ICON = 24;
 
   /* 背景：Canvas 2D 绘制一次 */
   function makeBG(w, h) {
@@ -1376,7 +1349,7 @@ var Dock = (function () {
     return cv;
   }
 
-  /* 图标：原生路径命令，不用 Path2D */
+  /* 图标：原生路径命令 */
   function drawIcon(c, i, cx, cy, col, lw) {
     c.save();
     c.beginPath();
@@ -1403,299 +1376,143 @@ var Dock = (function () {
     }
     c.restore();
   }
-  function makeSlotCanvas(slotW, h, dpr, i, active) {
-    var cv = document.createElement("canvas");
-    cv.width = Math.max(1, Math.round(slotW * dpr));
-    cv.height = Math.max(1, Math.round(h * dpr));
-    var c = cv.getContext("2d");
-    if (!c) return cv;
-    c.scale(dpr, dpr);
-    var cx = slotW / 2, col = active ? GREEN : "#A9ADB8";
-    drawIcon(c, i, cx, 22, col, active ? 2.1 : 1.7);
-    c.fillStyle = col;
-    c.font = (active ? "700" : "400") + " 10.5px " + FONT;
-    c.textAlign = "center";
-    c.fillText(LABELS[i], cx, 52);
-    return cv;
-  }
 
-  function layout(vw, vh) {
-    var w = Math.min(vw - 28, DEF.maxW);
-    return { w: w, h: DEF.height, slotW: w / SLOTS,
-             x0: (vw - w) / 2, cy: vh - DEF.bottom - DEF.height / 2 };
+  function iconCanvas(i, active, dpr) {
+    var cv = document.createElement("canvas");
+    cv.width = Math.max(1, Math.round(ICON * dpr));
+    cv.height = Math.max(1, Math.round(ICON * dpr));
+    cv.style.width = ICON + "px";
+    cv.style.height = ICON + "px";
+    cv.className = "tabbar__cv";
+    var c = cv.getContext("2d");
+    if (c) {
+      c.scale(dpr, dpr);
+      drawIcon(c, i, ICON / 2, ICON / 2, active ? GREEN : "#A9ADB8", active ? 2.1 : 1.7);
+    }
+    return cv;
   }
 
   var api = { inst: null };
   api.mount = function (opts) {
     var o = opts || {};
-    var vw = Math.max(240, window.innerWidth), vh = Math.max(320, window.innerHeight);
     var dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
-    var reduce = false;
-    try {
-      reduce = !!(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches);
-    } catch (e) {}
-    var P = reduce ? RM : DEF;
+    var vw = Math.max(240, window.innerWidth);
 
     var bg = makeBG(640, 640);
     bg.className = "glass-bg";
     if (bg.setAttribute) bg.setAttribute("aria-hidden", "true");
     document.body.insertBefore(bg, document.body.firstChild);
 
-    var dock = document.createElement("div");
-    dock.className = "glass-dock";
-    dock.tabIndex = 0;
-    dock.setAttribute("role", "group");
-    dock.setAttribute("aria-label", "导航栏：按住左右拖动，或使用左右方向键切换");
+    var bar = document.createElement("div");
+    bar.className = "tabbar";
 
-    var glass = document.createElement("div");
-    glass.className = "dock__glass";
-    var sheen = document.createElement("div");
-    sheen.className = "dock__sheen";
-    var glow = document.createElement("div");
-    glow.className = "dock__glow";
+    var pill = document.createElement("div");
+    pill.className = "tabbar__pill";
+    pill.setAttribute("aria-label", "主导航");
+
+    var ind = document.createElement("div");
+    ind.className = "tabbar__ind";
+
     var slots = document.createElement("div");
-    slots.className = "dock__slots";
+    slots.className = "tabbar__slots";
 
-    var cvs = [], s;
-    for (s = 0; s < SLOTS; s++) {
-      var slot = document.createElement("div");
-      slot.className = "dock__slot";
+    var btns = [], cvEls = [];
+    var cur = 0, slotW = 0, w = 0;
+
+    function activate(i, silent) {
+      var prev = cur;
+      cur = i;
+      for (var k = 0; k < SLOTS; k++) {
+        var on = k === cur;
+        toggleClass(btns[k], "is-on", on);
+        btns[k].setAttribute("aria-current", on ? "true" : "false");
+      }
+      var t = "translateX(" + (cur * slotW).toFixed(2) + "px)";
+      ind.style.webkitTransform = t;
+      ind.style.transform = t;
+      ind.style.opacity = (cur === PLUS) ? "0" : "1";
+      redraw(prev); redraw(cur);
+      if (silent) return;
+      if (cur === PLUS) {
+        if (typeof o.onCreate === "function") o.onCreate();
+        return;
+      }
+      var key = (o.keys || ["chat", "rooms", "create", "discover", "me"])[cur];
+      if (typeof o.onSelect === "function") o.onSelect(key, cur);
+    }
+
+    function redraw(i) {
+      if (!cvEls[i]) return;
+      var fresh = iconCanvas(i, i === cur, dpr);
+      cvEls[i].parentNode.replaceChild(fresh, cvEls[i]);
+      cvEls[i] = fresh;
+    }
+
+    function layout() {
+      vw = Math.max(240, window.innerWidth);
+      dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+      w = Math.min(vw - 28, 380);
+      slotW = (w - 12) / SLOTS;
+      pill.style.width = w + "px";
+      ind.style.width = slotW.toFixed(2) + "px";
+      for (var i = 0; i < SLOTS; i++) redraw(i);
+      activate(cur, true);
+    }
+
+    for (var s = 0; s < SLOTS; s++) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "tabbar__slot" + (s === PLUS ? " tabbar__slot--plus" : "");
       if (s === PLUS) {
-        var plus = document.createElement("span");
-        plus.className = "dock__plus";
-        plus.innerHTML = "<i></i><b></b>";
-        slot.appendChild(plus);
-        cvs.push(null);
+        b.setAttribute("aria-label", "创建房间");
+        b.innerHTML = '<span class="tabbar__plus"><i></i><b></b></span>';
+        cvEls.push(null);
       } else {
-        var off = document.createElement("canvas");
-        off.className = "dock__cv";
-        var on = document.createElement("canvas");
-        on.className = "dock__cv dock__cv--on";
-        slot.appendChild(off); slot.appendChild(on);
-        cvs.push([off, on]);
+        b.setAttribute("aria-label", LABELS[s]);
+        b.appendChild(iconCanvas(s, false, dpr));
+        cvEls.push(b.lastChild);
+        var lb = document.createElement("span");
+        lb.className = "tabbar__label";
+        lb.textContent = LABELS[s];
+        b.appendChild(lb);
       }
-      slots.appendChild(slot);
+      b.onclick = (function (idx) {
+        return function () { activate(idx); };
+      })(s);
+      slots.appendChild(b);
+      btns.push(b);
     }
 
-    var lens = document.createElement("div");
-    lens.className = "dock__lens";
-    lens.setAttribute("aria-hidden", "true");
+    pill.appendChild(ind);
+    pill.appendChild(slots);
+    bar.appendChild(pill);
+    document.body.appendChild(bar);
 
-    glass.appendChild(sheen);
-    glass.appendChild(glow);
-    glass.appendChild(slots);
-    glass.appendChild(lens);
-    dock.appendChild(glass);
-    document.body.appendChild(dock);
-
-    var S = { idx: 0, x: 0, v: 0, amt: 0, amtV: 0, down: false,
-              fx: 0, vel: 0, drag: false, lx: 0, sw: [1, 0, 0, 0, 0] };
-    var L = null, raf = 0, prev = 0, slotW = 0;
-
-    function geometry() {
-      L = layout(vw, vh);
-      dock.style.width = L.w + "px";
-      dock.style.bottom = DEF.bottom + "px";
-      S.x = L.x0 + L.slotW * (S.idx + .5);
-    }
-    function slotCenter(i) { return L.x0 + L.slotW * (i + .5); }
-
-    function redrawIcons() {
-      if (Math.abs(slotW - L.slotW) < .5) return;
-      slotW = L.slotW;
-      for (var i = 0; i < SLOTS; i++) {
-        if (!cvs[i]) continue;
-        var a = makeSlotCanvas(L.slotW, L.h, dpr, i, false);
-        var b = makeSlotCanvas(L.slotW, L.h, dpr, i, true);
-        cvs[i][0].parentNode.replaceChild(a, cvs[i][0]);
-        cvs[i][0] = a;
-        cvs[i][1].parentNode.replaceChild(b, cvs[i][1]);
-        cvs[i][1] = b;
-      }
-    }
-
-    function emit(i) {
-      var key = (o.keys || ["chat", "rooms", "create", "discover", "me"])[i];
-      if (i === PLUS) { if (typeof o.onCreate === "function") o.onCreate(); return; }
-      if (typeof o.onSelect === "function") o.onSelect(key, i);
-    }
-
-    function step(dt) {
-      var lo = L.x0 + P.lensW * .32, hi = L.x0 + L.w - P.lensW * .32;
-      var tx = slotCenter(S.idx);
-      var n = Math.max(1, Math.ceil(dt * 240)), h = dt / n, i;
-
-      if (S.down) {
-        var nx = Math.max(lo, Math.min(hi, S.fx));
-        var k = P.followStiff, c = 2 * P.followDamp * Math.sqrt(k);
-        for (i = 0; i < n; i++) { S.v += (-k * (S.x - nx) - c * S.v) * h; S.x += S.v * h; }
-        S.vel = S.v;
-      } else {
-        var k2 = P.stiff, c2 = 2 * P.damp * Math.sqrt(k2);
-        for (i = 0; i < n; i++) { S.v += (-k2 * (S.x - tx) - c2 * S.v) * h; S.x += S.v * h; }
-        S.vel *= Math.exp(-dt * P.velDecay);
-      }
-
-      var ta = S.down ? 1 : 0;
-      var ka = ta ? P.lensInK : P.lensOutK;
-      var ca = 2 * P.lensDamp * Math.sqrt(ka);
-      for (i = 0; i < n; i++) { S.amtV += (-ka * (S.amt - ta) - ca * S.amtV) * h; S.amt += S.amtV * h; }
-
-      var live = S.down;
-      for (i = 0; i < SLOTS; i++) {
-        if (!cvs[i]) continue;
-        var t = i === S.idx ? 1 : 0;
-        S.sw[i] += (t - S.sw[i]) * Math.min(1, dt * P.iconRate);
-        if (Math.abs(S.sw[i] - t) > 5e-4) live = true;
-      }
-      return live || Math.abs(S.x - tx) > .005 || Math.abs(S.v) > .05 ||
-             Math.abs(S.amt - ta) > 5e-4 || Math.abs(S.amtV) > .05;
-    }
-
-    function apply() {
-      var a = Math.max(0, Math.min(1, S.amt));
-      var st = Math.min(.32, Math.abs(S.vel) * P.stretch) * Math.min(1, a * 1.5);
-      var lw = (P.selW + (P.lensW - P.selW) * a) * (1 + st);
-      var lh = (P.selH + (P.lensH - P.selH) * a) * (1 - st * .45);
-      var sx = lw / LENS_BASE_W, sy = lh / LENS_BASE_H;
-      var t = "translate3d(" + (S.x - LENS_BASE_W / 2).toFixed(2) + "px,0,0) " +
-              "scale(" + sx.toFixed(4) + "," + sy.toFixed(4) + ")";
-      lens.style.webkitTransform = t;
-      lens.style.transform = t;
-      for (var i = 0; i < SLOTS; i++) {
-        if (cvs[i]) cvs[i][1].style.opacity = S.sw[i].toFixed(3);
-      }
-    }
-
-    function tick(now) {
-      raf = 0;
-      var dt = prev ? Math.min(.05, (now - prev) / 1000) : 1 / 60;
-      prev = now;
-      var live = step(dt);
-      apply();
-      if (live) raf = requestAnimationFrame(tick);   // 静止即停
-      else prev = 0;
-    }
-    function wake() { if (raf) return; prev = 0; raf = requestAnimationFrame(tick); }
-
-    function localX(clientX) {
-      var r = dock.getBoundingClientRect();
-      return (clientX - r.left) * (L.w / (r.width || 1));
-    }
-    function updateGlow(clientX, clientY) {
-      var r = dock.getBoundingClientRect();
-      var x = clientX - r.left, y = clientY - r.top;
-      glow.style.background = "radial-gradient(circle at " + x.toFixed(1) + "px " +
-        y.toFixed(1) + "px,rgba(255,255,255,.20),rgba(255,255,255,0) 55%)";
-    }
-    function onDown(clientX, clientY, ev) {
-      var r = dock.getBoundingClientRect();
-      if (clientY < r.top - 12 || clientY > r.bottom + 12) return false;
-      S.down = true; S.drag = false;
-      S.fx = L.x0 + localX(clientX); S.lx = S.fx;
-      addClass(glow, "is-on");
-      updateGlow(clientX, clientY);
-      if (ev && ev.preventDefault) ev.preventDefault();
-      wake();
-      return true;
-    }
-    function onMove(clientX, clientY, ev) {
-      if (!S.down) return;
-      if (Math.abs(L.x0 + localX(clientX) - S.lx) > 3) S.drag = true;
-      S.fx = L.x0 + localX(clientX);
-      updateGlow(clientX, clientY);
-      if (ev && ev.preventDefault) ev.preventDefault();
-      wake();
-    }
-    function onUp() {
-      if (!S.down) return;
-      S.down = false;
-      var best = 0, bd = 1e9, i;
-      for (i = 0; i < SLOTS; i++) {
-        if (i === PLUS) continue;
-        var d = Math.abs(slotCenter(i) - S.fx);
-        if (d < bd) { bd = d; best = i; }
-      }
-      S.idx = best;
-      S.v = S.drag ? S.v * .85 : 0;      // 点按不继承惯性
-      removeClass(glow, "is-on");
-      emit(best);
-      wake();
-    }
-
-    if (window.PointerEvent) {
-      dock.addEventListener("pointerdown", function (e) {
-        if (e.pointerType === "mouse" && e.button !== 0) return;
-        if (onDown(e.clientX, e.clientY, e) && dock.setPointerCapture) {
-          try { dock.setPointerCapture(e.pointerId); } catch (err) {}
-        }
-      });
-      dock.addEventListener("pointermove", function (e) { onMove(e.clientX, e.clientY, e); });
-      dock.addEventListener("pointerup", onUp);
-      dock.addEventListener("pointercancel", onUp);
-    } else {
-      dock.addEventListener("mousedown", function (e) { onDown(e.clientX, e.clientY, e); });
-      document.addEventListener("mousemove", function (e) {
-        if (S.down) onMove(e.clientX, e.clientY, null);
-      });
-      document.addEventListener("mouseup", onUp);
-      dock.addEventListener("touchstart", function (e) {
-        var t = e.touches[0]; onDown(t.clientX, t.clientY, e);
-      }, false);
-      dock.addEventListener("touchmove", function (e) {
-        var t = e.touches[0]; onMove(t.clientX, t.clientY, e);
-      }, false);
-      dock.addEventListener("touchend", onUp);
-      dock.addEventListener("touchcancel", onUp);
-    }
-    dock.addEventListener("contextmenu", function (e) { e.preventDefault(); });
-
-    dock.addEventListener("keydown", function (e) {
+    /* 键盘：← → 在槽位间移动，自动跳过「+」 */
+    pill.addEventListener("keydown", function (e) {
       var i = -1, dir = 1;
-      if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.keyCode === 39 || e.keyCode === 40) i = S.idx + 1;
-      else if (e.key === "ArrowLeft" || e.key === "ArrowUp" || e.keyCode === 37 || e.keyCode === 38) { i = S.idx - 1; dir = -1; }
-      else if (e.key === "Home" || e.keyCode === 36) i = 0;
-      else if (e.key === "End" || e.keyCode === 35) { i = SLOTS - 1; dir = -1; }
-      if (i < 0) return;
+      if (e.key === "ArrowRight" || e.keyCode === 39) i = cur + 1;
+      else if (e.key === "ArrowLeft" || e.keyCode === 37) { i = cur - 1; dir = -1; }
+      else return;
       e.preventDefault();
       i = ((i % SLOTS) + SLOTS) % SLOTS;
       while (i === PLUS) i = (i + dir + SLOTS) % SLOTS;
-      S.idx = i; S.v = 0;
-      emit(i); wake();
+      activate(i);
+      try { btns[i].focus(); } catch (err) {}
     });
 
-    geometry();
-    slotW = 0; redrawIcons();
-    S.x = slotCenter(0);
-    apply();
-    wake();
+    layout();
 
     var rt = 0;
     window.addEventListener("resize", function () {
       clearTimeout(rt);
-      rt = setTimeout(function () {
-        vw = Math.max(240, window.innerWidth);
-        vh = Math.max(320, window.innerHeight);
-        dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
-        geometry(); redrawIcons(); apply(); wake();
-      }, 150);
-    });
-
-    document.addEventListener("visibilitychange", function () {
-      if (document.hidden) { if (raf) cancelAnimationFrame(raf); raf = 0; prev = 0; }
-      else wake();
+      rt = setTimeout(layout, 150);
     });
 
     api.inst = {
-      setActive: function (i, silent) {
-        if (!cvs[i]) return;
-        S.idx = i;
-        if (!silent) emit(i);
-        wake();
-      },
-      show: function () { dock.style.opacity = "1"; },
-      hide: function () { dock.style.opacity = "0"; },
-      wake: wake
+      setActive: function (i, silent) { activate(i, true); },
+      show: function () { bar.style.visibility = "visible"; bar.style.opacity = "1"; },
+      hide: function () { bar.style.visibility = "hidden"; bar.style.opacity = "0"; }
     };
     return api.inst;
   };
@@ -1813,12 +1630,12 @@ function wire() {
     $("#feed").innerHTML = "";
     setRoomUI();
     removeClass($("#gate"), "is-hidden");
-    if (Dock.inst) Dock.inst.hide();
+    if (Tabbar.inst) Tabbar.inst.hide();
     $("#authName").value = ""; $("#authPass").value = "";
     toast("已退出登录");
   };
 
-  Dock.inst = Dock.mount({
+  Tabbar.inst = Tabbar.mount({
     onSelect: function (key) { show(key); },
     onCreate: function () { if (App.token) openModal("mCreate"); }
   });
@@ -1846,14 +1663,12 @@ function boot() {
 
   probe().then(function (r) {
     try { console.log("[NodeCrypt] 内核能力", JSON.stringify(r)); } catch (e) {}
-    if (r && r.gcm === false)
-      toast("当前内核缺少 AES-GCM，消息加解密需要降级方案", true);
-    if (r && r.pbkdf2 === false)
-      toast("当前内核缺少 PBKDF2，无法派生密钥", true);
+    if (r && r.gcm === false) toast("当前内核缺少 AES-GCM，消息加解密需要降级方案", true);
+    if (r && r.pbkdf2 === false) toast("当前内核缺少 PBKDF2，无法派生密钥", true);
   });
 
   wire();
-  if (Dock.inst) Dock.inst.hide();
+  if (Tabbar.inst) Tabbar.inst.hide();
 
   restore().then(function (ok) {
     if (!ok) removeClass($("#gate"), "is-hidden");
