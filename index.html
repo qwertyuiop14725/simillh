@@ -955,10 +955,16 @@ var ST={
   authMode:'login',token:'',id:'',name:'',device:null,store:null,
   contacts:{},msgs:{},urls:{},burnTimers:{},hidden:{},verified:{},
   cur:'',cursor:0,dcursor:0,pollTimer:null,busy:false,theme:'light',
-  adminToken:'',dbTable:'users',dbLimit:30,dbOffset:0,dbKw:'',dbData:null,
+  adminToken:'',dbTable:'users',dbLimit:30,dbOffset:0,dbKw:'',dbData:null,backupPending:null,
   listTab:'all',search:'',lastListSig:'',modal:'',lastBackup:0,listAnim:1,
-  sendChain:{},sessionPending:{}
+  sendChain:{},sessionPending:{},skipIds:{},storeDirty:false,ratchetChain:{}
 };
+/* 解密失败的消息只在本会话内跳过，不写进会持久化的 ST.hidden，避免备份无限膨胀 */
+function markSkip(id){
+  ST.skipIds[id]=1;
+  var k=Object.keys(ST.skipIds);
+  if(k.length>500)delete ST.skipIds[k[0]];
+}
 
 // ---------- 网络 ----------
 function api(action,data){
@@ -1000,19 +1006,29 @@ function pruneSent(maxChars){
     delete ST.store.sent[keys[i]];
   }
 }
-function saveStore(){
-  if(!ST.store||!ST.device)return Promise.resolve();
-  ls('sig_store_'+ST.id,JSON.stringify(encLocal(ST.store,ub64(ST.device.key))));
-  return uploadBackup();
+/* encLocal 返回 Promise，必须先等密文再序列化；直接 stringify(Promise) 只会得到 "{}"，
+   导致本机加密密钥库永远无效、每次登录都被迫走服务端 backup 解密 */
+function saveStore(force){
+  if(!ST.store||!ST.device||!ST.device.key||!ST.id)return Promise.resolve();
+  return encLocal(ST.store,ub64(ST.device.key)).then(function(e){
+    ls('sig_store_'+ST.id,JSON.stringify(e));
+  }).catch(function(){return null;}).then(function(){
+    return uploadBackup(force);
+  });
 }
-function uploadBackup(){
+function uploadBackup(force){
   if(!ST.store||!ST.device||!ST.device.backupKey)return Promise.resolve();
-  if(Date.now()-ST.lastBackup<2000)return Promise.resolve();
+  if(ST.backupPending)return ST.backupPending;
+  /* 轮询每 1.5s 一次，解密成功后都要落本地密钥库；备份上传单独节流，避免频繁加密整库上传 */
+  if(!force&&Date.now()-ST.lastBackup<15000)return Promise.resolve();
   var plain=JSON.stringify(ST.store);
   if(plain.length>560000)pruneSent(200000);
-  return aesEnc(ub64(ST.device.backupKey),utf8(plain),utf8('sig-backup:'+ST.id)).then(function(e){
+  ST.backupPending=aesEnc(ub64(ST.device.backupKey),utf8(plain),utf8('sig-backup:'+ST.id)).then(function(e){
     return api('backup',{backup:JSON.stringify(e)});
-  }).then(function(r){if(!r.error)ST.lastBackup=Date.now();return r;}).catch(function(){return null;});
+  }).then(function(r){
+    ST.backupPending=null;if(!r.error)ST.lastBackup=Date.now();return r;
+  }).catch(function(){ST.backupPending=null;return null;});
+  return ST.backupPending;
 }
 function loadLocal(id){
   var dev=JSON.parse(ls('sig_device_'+id||'null')||'null'),blob=JSON.parse(ls('sig_store_'+id||'null')||'null');
@@ -1055,6 +1071,16 @@ function freshStore(id){
 // ---------- X3DH + 双棘轮 ----------
 /* Signal Double Ratchet 建议的"跳过消息密钥"上限：兼容乱序，同时阻断恶意大序号造成派生风暴 */
 var MAX_SKIP=1000;
+/* 收发可能同时cloneState再写回ratchets[peer]，后写者会覆盖前写者的发送链或接收链，
+   导致消息密钥被重用。用 per-peer 队列把"读状态→派生→写回"整段串行化。 */
+function withRatchet(peer,fn){
+  var prev=ST.ratchetChain[peer]||Promise.resolve();
+  var job=prev.catch(function(){}).then(function(){return fn();});
+  ST.ratchetChain[peer]=job;
+  var clean=function(){if(ST.ratchetChain[peer]===job)delete ST.ratchetChain[peer];};
+  job.then(clean,clean);
+  return job;
+}
 function aadOf(h){return utf8('sig-aad-v1:'+JSON.stringify({v:1,from:h.from,to:h.to,dh:h.dh,pn:h.pn,n:h.n,ttl:h.ttl,kind:h.kind,ts:h.ts,iv:h.iv}));}
 function x3dhInit(peer,peerIdentityPub,bundle){
   return verifyData(peerIdentityPub,bundle.spk_sig,utf8('sig-spk-v1:'+peer+':'+bundle.spk_id+':'+bundle.spk_pub)).then(function(okv){
@@ -1138,7 +1164,7 @@ function ensureSendChain(st){
     return st;
   });
 }
-function encryptMsg(peer,kind,plainObj,ttl){
+function encryptMsgInner(peer,kind,plainObj,ttl){
   var st0=ST.store.ratchets[peer];
   if(!st0)return Promise.reject(new Error('NO_SESSION'));
   var st=cloneState(st0);
@@ -1161,7 +1187,10 @@ function encryptMsg(peer,kind,plainObj,ttl){
     });
   });
 }
-function decryptMsg(peer,body){
+function encryptMsg(peer,kind,plainObj,ttl){
+  return withRatchet(peer,function(){return encryptMsgInner(peer,kind,plainObj,ttl);});
+}
+function decryptMsgInner(peer,body){
   var env;try{env=JSON.parse(body);}catch(e){return Promise.resolve(null);}
   if(!env||env.v!==1||typeof env.n!=='number'||!env.dh||!env.iv||!env.c)return Promise.resolve(null);
   var st0=ST.store.ratchets[peer];
@@ -1170,13 +1199,13 @@ function decryptMsg(peer,body){
   if(env.x3dh&&st0&&st0.rk&&!st0.established&&!st0.recvCK&&ST.id>peer){
     ST.store.ratchets[peer]=null;
     return x3dhAccept(peer,{peerIdentity:c.identity_pub},env.x3dh).then(function(){
-      return decryptMsg(peer,body);
+      return decryptMsgInner(peer,body);
     }).catch(function(){return null;});
   }
   // 接收方首次收到发起方消息，用 x3dh 建立会话
   if((!st0||!st0.rk)&&env.x3dh){
     return x3dhAccept(peer,{peerIdentity:c.identity_pub},env.x3dh).then(function(){
-      return decryptMsg(peer,body);
+      return decryptMsgInner(peer,body);
     }).catch(function(){return null;});
   }
   if(!st0)return Promise.resolve(null);
@@ -1207,6 +1236,9 @@ function decryptMsg(peer,body){
     });
   }).catch(function(){return null;});
 }
+function decryptMsg(peer,body){
+  return withRatchet(peer,function(){return decryptMsgInner(peer,body);});
+}
 function startSession(peer){
   var c=ST.contacts[peer];
   if(!c||c.state!==1)return Promise.reject(new Error('NOT_FRIEND'));
@@ -1221,11 +1253,11 @@ function startSession(peer){
       toast('⚠ 对方身份密钥已变更，请核对安全码');
     }
     c.identity_pub=b.identity_pub;
-    return x3dhInit(peer,b.identity_pub,b);
+    return withRatchet(peer,function(){return x3dhInit(peer,b.identity_pub,b);});
   }).then(function(r){
     if(low)return fillOpks(ST.store,12).then(function(add){return api('upload_prekeys',{opks:add});}).then(function(){return r;});
     return r;
-  }).then(function(r){saveStore();return r;}).then(function(r){delete ST.sessionPending[peer];return r;},
+  }).then(function(r){saveStore(true);return r;}).then(function(r){delete ST.sessionPending[peer];return r;},
     function(e){delete ST.sessionPending[peer];throw e;});
   return ST.sessionPending[peer];
 }
@@ -1268,7 +1300,9 @@ function doAuth(){
   return api('salt',{id:id}).then(function(sr){
     if(sr.error)throw new Error(sr.error);
     if(reg)return derivePin(id,pin,sr.salt).then(function(k){return {keys:k,salt:sr.salt};});
-    if(localPin)return {keys:{authHash:localPin.authHash,backupKey:localPin.backupKey},salt:sr.salt,local:localPin};
+    // 旧版本或损坏的设备凭证可能缺 backupKey，此时改走口令派生而非让 ub64(undefined) 抛错
+    if(localPin&&localPin.authHash&&localPin.backupKey)
+      return {keys:{authHash:localPin.authHash,backupKey:localPin.backupKey},salt:sr.salt,local:localPin};
     return derivePin(id,pin,sr.salt).then(function(k){return {keys:k,salt:sr.salt};});
   }).then(function(ctx){
     if(reg){
@@ -1282,7 +1316,7 @@ function doAuth(){
           if(r.error)throw new Error(r.error);
           ST.device={key:b64u(rnd(32)),authHash:ctx.keys.authHash,backupKey:ctx.keys.backupKey,token:r.token};
           ST.store=f.store;ST.id=id;ST.name=r.name;ST.token=r.token;
-          ls('sig_device_'+id,JSON.stringify(ST.device));saveStore();
+          ls('sig_device_'+id,JSON.stringify(ST.device));saveStore(true);
         });
       });
     }
@@ -1296,7 +1330,7 @@ function doAuth(){
       return aesDec(ub64(ctx.keys.backupKey),JSON.parse(r.backup||'{}'),utf8('sig-backup:'+id))
         .then(function(p){return JSON.parse(unutf8(p));}).catch(function(){return null;}).then(function(st){
           if(!st)throw new Error('BACKUP_FAIL');
-          ST.store=st;ls('sig_device_'+id,JSON.stringify(ST.device));saveStore();
+          ST.store=st;ls('sig_device_'+id,JSON.stringify(ST.device));saveStore(true);
         });
     });
   }).then(function(){enterApp();}).catch(function(e){
@@ -1312,7 +1346,14 @@ function loadLocalReturn(id){
 function errText(c){
   var m={ID_TAKEN:'此 ID 已被注册，请换一个',BAD_CRED:'ID 或恢复口令错误',BANNED:'此账号已被封禁',
     RATE_LIMIT:'尝试过于频繁，请稍后',ACCOUNT_LIMIT:'账号数量已达上限',NO_USER:'用户不存在',
-    BACKUP_FAIL:'恢复口令错误，无法解密身份密钥',BAD_INPUT:'输入格式错误',NET:'网络异常',TIMEOUT:'请求超时'};
+    BACKUP_FAIL:'恢复口令错误，无法解密身份密钥',BAD_INPUT:'输入格式错误',NET:'网络异常',TIMEOUT:'请求超时',
+    TOO_LARGE:'内容过大，请压缩后重试',BAD_JSON:'数据格式错误',METHOD:'请求方式不支持',
+    DB_UNBOUND:'服务端未绑定 D1 数据库（变量名必须为 DB）',DB_INIT_FAIL:'数据库初始化失败，请重新部署或检查 D1 绑定',
+    DB_FAIL:'服务端暂时不可用，请稍后重试',INTERNAL:'服务端暂时不可用，请稍后重试',
+    NO_AUTH:'登录状态已失效，请重新登录',NO_ADMIN:'管理员会话已过期，请重新验证',
+    DB_QUERY_FAIL:'数据库查询失败',DB_DELETE_FAIL:'删除失败',NOT_OWNER:'只能删除自己发送的消息',
+    BAD_KEY:'口令错误',BLOCKED:'对方已屏蔽',NO_REQUEST:'没有待处理的好友申请',NO_FRIEND:'请先成为好友',
+    BAD_ID:'请输入六位数字 ID',BAD_TABLE:'数据表无效',NO_TABLE:'数据表不存在',UNKNOWN_ACTION:'接口不存在'};
   return m[c]||'操作失败：'+c;
 }
 function enterApp(){
@@ -1326,6 +1367,10 @@ function enterApp(){
   $('my-avatar').textContent=(ST.name||ST.id).charAt(0).toUpperCase();$('my-avatar').style.background=avColor(ST.id);
   $('set-id').textContent=ST.id;$('set-name').value=ST.name;
   ST.cursor=0;ST.dcursor=0;ST.contacts={};ST.msgs={};ST.cur='';
+  ST.skipIds={};ST.storeDirty=false;ST.ratchetChain={};ST.backupPending=null;
+  ST.sessionPending={};ST.sendChain={};
+  Object.keys(ST.burnTimers||{}).forEach(function(k){clearTimeout(ST.burnTimers[k]);});
+  ST.burnTimers={};
   if(!ST.store.hidden||Array.isArray(ST.store.hidden))ST.store.hidden={};
   if(!ST.store.sent)ST.store.sent={};
   ST.hidden=ST.store.hidden;
@@ -1333,19 +1378,35 @@ function enterApp(){
 }
 function signOut(){
   stopPoll();api('logout',{}).catch(function(){});
+  /* 先释放所有图片 blob URL 与焚毁定时器，否则频繁切换账号会持续泄漏内存 */
+  try{
+    Object.keys(ST.burnTimers||{}).forEach(function(k){clearTimeout(ST.burnTimers[k]);delete ST.burnTimers[k];});
+    Object.keys(ST.msgs||{}).forEach(function(p){(ST.msgs[p]||[]).forEach(dropUrl);});
+  }catch(e){}
   ST.token='';ST.store=null;ST.device=null;ST.adminToken='';
+  ST.hidden={};ST.msgs={};ST.contacts={};ST.cur='';ST.cursor=0;ST.dcursor=0;
+  ST.sessionPending={};ST.sendChain={};ST.backupPending=null;ST.skipIds={};ST.storeDirty=false;ST.ratchetChain={};
+  if(!$('img-view').classList.contains('hidden'))hideImage();
+  $('app').classList.remove('show-chat');$('scrim').classList.add('hidden');
+  MODAL_IDS.forEach(function(m){var e=$(m);if(e){e.classList.add('hidden');e.classList.remove('anim-in','anim-out');}});
+  ST.modal='';
+  $('chat-head').classList.add('hidden');$('composer').classList.add('hidden');
+  $('chat-empty').classList.remove('hidden');$('msgs').classList.add('hidden');
   var ap=$('app'),au=$('auth');
   ap.classList.remove('app-in');ap.classList.add('app-out');
   setTimeout(function(){ap.classList.add('hidden');ap.classList.remove('app-out');},230);
   au.classList.remove('hidden','auth-out');au.classList.add('auth-in');
   setTimeout(function(){au.classList.remove('auth-in');},320);
-  $('au-pin-login').value='';closeModal();renderAuth();
+  $('au-pin-login').value='';modalGen++;
+  if(closeTimer){clearTimeout(closeTimer);closeTimer=null;}
+  renderAuth(true);
 }
 
 // ---------- 轮询与渲染 ----------
 function schedulePoll(){
   stopPoll();
-  var wait=document.hidden?5000:1500;
+  if(!ST.token)return;   /* 登出后不再空转定时器 */
+  var wait=window.sigVisible()?1500:5000;
   ST.pollTimer=setTimeout(function(){poll().then(schedulePoll);},wait);
 }
 function stopPoll(){if(ST.pollTimer){clearTimeout(ST.pollTimer);ST.pollTimer=null;}}
@@ -1360,18 +1421,24 @@ function poll(){
     ST.contacts={};
     for(i=0;i<cs.length;i++){c=cs[i];ST.contacts[c.id]=c;c.timer=Number(c.timer)||0;}
     var ms=r.messages||[],ds=r.deletions||[];
-    ST.cursor=Number(r.cursor)||0;ST.dcursor=Number(r.dcursor)||0;
+    /* 不能直接采用服务端 cursor：某条密文解密失败（会话未就绪 / 并发竞争 / 数据损坏）时，
+       cursor 已经越过它，这条消息就永远丢了。改为本地按"已消费"逐条推进。 */
+    var nextCursor=ST.cursor;
+    ST.dcursor=Number(r.dcursor)||0;
     return seq(ds,function(d){
       ST.hidden[d.msg_id]=1;
-      var arr=ST.msgs[d.pair];
+      /* d.pair 是 "a:b"，而 ST.msgs 以对端 ID 为键，必须先取 peer */
+      var dp=String(d.pair||'').split(':').filter(function(x){return x!==ST.id;})[0];
+      var arr=dp?ST.msgs[dp]:null;
       if(arr)for(var j=arr.length-1;j>=0;j--)if(arr[j].id===d.msg_id){dropUrl(arr[j]);arr.splice(j,1);}
       var node=document.querySelector('[data-mid="'+d.msg_id+'"]');
-    if(node){node.classList.add('out');setTimeout(function(){if(node.parentNode)node.parentNode.removeChild(node);},200);}
+      if(node){node.classList.add('out');setTimeout(function(){if(node.parentNode)node.parentNode.removeChild(node);},200);}
       ST.lastListSig='';
       return null;
     }).then(function(){
       return seq(ms,function(m){
-        if(ST.hidden[m.id])return null;
+        if(m.seq>nextCursor)nextCursor=m.seq;   /* 无论成败都视为已消费，避免坏消息把游标卡死 */
+        if(ST.hidden[m.id]||ST.skipIds[m.id])return null;
         var peer=m.pair.split(':').filter(function(x){return x!==ST.id;})[0];
         if(!peer)return null;
         if(!ST.msgs[peer])ST.msgs[peer]=[];
@@ -1396,7 +1463,8 @@ function poll(){
           return null;
         }
         return decryptMsg(peer,m.body).then(function(d){
-          if(!d)return null;
+          if(!d){markSkip(m.id);return null;}
+          ST.storeDirty=true;   /* 棘轮已推进，必须落盘，否则刷新后状态回退 */
           var item={id:m.id,seq:m.seq,from:m.sender,kind:d.kind||'text',text:d.plain.t||'',
             data:d.plain.d||'',mime:d.plain.m||'image/jpeg',ts:d.ts||m.created_at,ttl:d.ttl||0,
             readAt:m.read_at||0,burnAt:m.burn_at||0,url:'',status:'read'};
@@ -1417,19 +1485,30 @@ function poll(){
         });
       }
       var keys=Object.keys(groups).slice(0,6);
-      return seq(keys,function(k){return api('read',{ids:groups[k].slice(0,80),ttl:Number(k)});});
+      return seq(keys,function(k){return api('read',{ids:groups[k].slice(0,60),ttl:Number(k)});});
     }).then(function(){
+      ST.cursor=nextCursor;   /* 整批处理完成才提交游标，中途异常可安全重拉 */
+      if(ST.storeDirty){ST.storeDirty=false;saveStore();}
       if(Date.now()-ST.lastBackup>60000&&ST.store&&ST.device&&ST.device.backupKey){
-        uploadBackup();
+        uploadBackup(true);
       }
       renderConvList();renderHead();
     });
   }).catch(function(){ST.busy=false;});
 }
 function makeUrl(item){
-  try{return U.createObjectURL(new Blob([ub64(item.data)],{type:item.mime}));}catch(e){return '';}
+  try{
+    if(!U||!U.createObjectURL||!window.Blob)return '';
+    return U.createObjectURL(new Blob([ub64(item.data)],{type:item.mime}));
+  }catch(e){return '';}
 }
-function dropUrl(item){if(item&&item.url){U.revokeObjectURL(item.url);item.url='';}}
+/* 部分老内核 / 内置浏览器的 URL 对象没有 revokeObjectURL，
+   直接调用会抛异常并中断 signOut 后续的全部清理 */
+function dropUrl(item){
+  if(!item||!item.url)return;
+  try{if(U&&U.revokeObjectURL)U.revokeObjectURL(item.url);}catch(e){}
+  item.url='';
+}
 function setBurn(peer,item,burnAt){
   if(item.burnAt===burnAt)return;
   item.burnAt=burnAt;
@@ -1443,19 +1522,23 @@ function setBurn(peer,item,burnAt){
     var node=document.querySelector('[data-mid="'+item.id+'"]');
     if(node){node.classList.add('out');setTimeout(function(){if(node.parentNode)node.parentNode.removeChild(node);},200);}
     delete ST.burnTimers[item.id];
+    ST.lastListSig='';renderConvList();   /* 会话预览也要跟着消失 */
   },delay);
 }
 
-function renderAuth(){
+function renderAuth(animate){
   var reg=ST.authMode==='reg';
   $('tab-login').className=reg?'':'on';$('tab-reg').className=reg?'on':'';
   $('reg-fields').classList.toggle('hidden',!reg);$('login-fields').classList.toggle('hidden',reg);
   $('btn-auth').textContent=reg?'注册并进入':'登录';
-  $('auth-err').textContent='';
   var id=($('au-id').value||'').replace(/\D/g,'');
   $('lb-pin-login').textContent=ls('sig_device_'+id)?'恢复口令（本机已注册可留空）':'恢复口令（首次在本机登录必填）';
-  var card=document.querySelector('.auth-card');
-  if(card){card.classList.remove('card-in');void card.offsetWidth;card.classList.add('card-in');}
+  /* 输入 ID 时会频繁调用本函数，重播 card-in 会让整张卡片不停抖动；只在切 tab / 登出时播放 */
+  if(animate){
+    $('auth-err').textContent='';
+    var card=document.querySelector('.auth-card');
+    if(card){card.classList.remove('card-in');void card.offsetWidth;card.classList.add('card-in');}
+  }
 }
 function setListTab(tab){
   ST.listTab=tab;ST.listAnim=1;
@@ -1468,7 +1551,10 @@ function reqList(){var a=[],k;for(k in ST.contacts)if(ST.contacts[k].state===0&&
 function renderConvList(){
   var box=$('conv-list'),list=ST.listTab==='req'?reqList():friendsList(),q=ST.search.trim().toLowerCase(),h='';
   var reqs=reqList().length;$('req-badge').textContent=String(reqs);$('req-badge').classList.toggle('hidden',!reqs);
-  var sig=ST.listTab+'|'+q+'|'+ST.cur+'|'+list.map(function(c){return [c.id,c.name,c.state,c.timer,c.last_msg_at,(ST.msgs[c.id]||[]).length].join(',');}).join(';');
+  var sig=ST.listTab+'|'+q+'|'+ST.cur+'|'+list.map(function(c){
+    var a=ST.msgs[c.id]||[],last=a[a.length-1];
+    return [c.id,c.name,c.state,c.timer,c.last_msg_at,a.length,last?last.id:''].join(',');
+  }).join(';');
   if(sig===ST.lastListSig)return;
   ST.lastListSig=sig;
   if(!list.length){
@@ -1544,7 +1630,10 @@ function appendBubble(peer,m,noScroll,idx){
   var box=$('msgs'),mine=m.from===ST.id,d=document.createElement('div');
   d.className='msg '+(mine?'mine':'in');d.setAttribute('data-mid',m.id);
   if(idx!=null&&idx<12)d.style.animationDelay=(idx*26)+'ms';
-  var body=m.kind==='image'?'<div class="bubble img"><img src="'+m.url+'" alt="加密图片" data-view="'+m.id+'"></div>':'<div class="bubble">'+esc(m.text)+'</div>';
+  var body=m.kind==='image'
+    ? (m.url?'<div class="bubble img"><img src="'+m.url+'" alt="加密图片" data-view="'+m.id+'"></div>'
+            :'<div class="bubble">[图片无法显示：当前浏览器不支持本地预览]</div>')
+    : '<div class="bubble">'+esc(m.text)+'</div>';
   var status=mine?(m.readAt?'<span title="已读">已读 ✓✓</span>':'<span title="已发送">已发送 ✓</span>'):'';
   var burn=m.burnAt?'<span class="burn-badge"><svg class="ic xs"><use href="#i-flame"/></svg>'+Math.max(1,Math.ceil((m.burnAt-Date.now())/1000))+'s</span>':(m.ttl?'<span class="burn-badge"><svg class="ic xs"><use href="#i-flame"/></svg>'+fmtTimer(m.ttl)+'</span>':'');
   var act=mine?'<button class="msg-act" data-del="'+m.id+'" type="button" title="删除消息">×</button>':'';
@@ -1556,16 +1645,22 @@ function appendBubble(peer,m,noScroll,idx){
   if(del)del.addEventListener('click',function(e){e.stopPropagation();deleteOwn(peer,m.id);});
   if(!noScroll)box.scrollTop=box.scrollHeight;
 }
+var imgGen=0;
 function showImage(url){
+  if(!url){toast('图片数据不可用');return;}
+  imgGen++;
   var v=$('img-view');
   v.classList.remove('hidden','anim-in','anim-out');
   $('img-view-src').src=url;
   void v.offsetWidth;v.classList.add('anim-in');
 }
 function hideImage(){
-  var v=$('img-view');
+  var gen=++imgGen,v=$('img-view');
   v.classList.remove('anim-in');v.classList.add('anim-out');
-  setTimeout(function(){v.classList.add('hidden');v.classList.remove('anim-out');$('img-view-src').src='';},190);
+  setTimeout(function(){
+    if(gen!==imgGen)return;   /* 关闭动画期间又打开了新图，旧收尾作废 */
+    v.classList.add('hidden');v.classList.remove('anim-out');$('img-view-src').src='';
+  },190);
 }
 
 // ---------- 发送 / 删除 ----------
@@ -1588,7 +1683,7 @@ function sendMsg(kind,plainObj){
       var keys=Object.keys(ST.store.sent);if(keys.length>300)keys.slice(0,keys.length-300).forEach(function(k){delete ST.store.sent[k];});
       pruneSent(220000);
       appendBubble(peer,item);ST.lastListSig='';renderConvList();
-      saveStore();
+      saveStore(true);
     });
   }).catch(function(e){toast(e.message==='NO_SESSION'?'等待密钥协商完成，请稍后重试':errText(e.message));});
   ST.sendChain[peer]=job;
@@ -1750,20 +1845,31 @@ function dbApi(p){p.action='admin';p.atoken=ST.adminToken;return api('admin',p);
 function adminVerify(){
   var raw=($('admin-key').value||'').trim();
   if(!raw){$('admin-err').textContent='请输入管理口令';return;}
-  var key=/^[a-fA-F0-9]{32}$/.test(raw)?raw.toLowerCase():md5(raw);
-  $('btn-admin-verify').disabled=true;$('admin-err').textContent='';
+  // 直接提交口令原文，由服务端统一做哈希比对（兼容明文 / MD5 hex / 环境变量自定义哈希）
+  var key=raw;
+  if($('btn-admin-verify').disabled)return;   /* 防重复点击累积失败次数触发限流 */
+  $('btn-admin-verify').disabled=true;$('admin-err').textContent='正在验证…';
   return dbApi({op:'verify',key:key}).then(function(r){
     $('btn-admin-verify').disabled=false;
-    if(r.error){$('admin-err').textContent=r.error==='RATE_LIMIT'?'尝试过于频繁，请稍后再试':'口令错误';return;}
+    if(r.error){
+      if(r.error==='RATE_LIMIT')$('admin-err').textContent=r.retry_after?'尝试过于频繁，请 '+r.retry_after+' 秒后再试':'尝试过于频繁，请稍后再试';
+      else $('admin-err').textContent=errText(r.error);
+      return;
+    }
     ST.adminToken=r.atoken;$('admin-login').classList.add('hidden');
     var bx=$('admin-box');bx.classList.remove('hidden','fade-in');void bx.offsetWidth;bx.classList.add('fade-in');
+    $('admin-err').textContent='';
     placeFixedSoon();
     loadDbOverview();
-  }).catch(function(){$('btn-admin-verify').disabled=false;$('admin-err').textContent='网络异常';});
+  }).catch(function(e){
+    $('btn-admin-verify').disabled=false;
+    $('admin-err').textContent=errText(e&&e.message||'NET');
+  });
 }
 function loadDbOverview(){
   return dbApi({op:'db_overview'}).then(function(r){
-    if(r.error==='NO_ADMIN'){ST.adminToken='';$('admin-login').classList.remove('hidden');$('admin-box').classList.add('hidden');placeFixedSoon();return;}
+    if(r.error==='NO_ADMIN'){ST.adminToken='';$('admin-login').classList.remove('hidden');$('admin-box').classList.add('hidden');$('admin-err').textContent='管理员会话已过期，请重新验证';placeFixedSoon();return;}
+    if(r.error){$('db-info').textContent='加载失败：'+errText(r.error);placeFixedSoon();return;}
     var tabs=$('db-tabs'),h='',total=0;
     (r.tables||[]).forEach(function(t){total+=t.count;h+='<button type="button" class="db-tab'+(t.name===ST.dbTable?' on':'')+'" data-t="'+esc(t.name)+'">'+esc(t.label)+' ('+t.count+')</button>';});
     $('db-info').textContent='共 '+(r.tables||[]).length+' 张表 · '+total+' 条记录';
@@ -1771,13 +1877,13 @@ function loadDbOverview(){
     placeFixedSoon();            /* 8 个表签可能换行，弹窗高度随之变化 */
     tabs.querySelectorAll('[data-t]').forEach(function(b){b.addEventListener('click',function(){ST.dbTable=b.getAttribute('data-t');ST.dbOffset=0;ST.dbKw='';$('db-kw').value='';loadDbOverview();});});
     return loadDbRows();
-  });
+  }).catch(function(e){$('db-info').textContent='加载失败：'+errText(e&&e.message||'NET');});
 }
 function loadDbRows(){
   return dbApi({op:'db_rows',table:ST.dbTable,limit:ST.dbLimit,offset:ST.dbOffset,kw:ST.dbKw}).then(function(r){
     if(r.error==='NO_ADMIN'){ST.adminToken='';$('admin-login').classList.remove('hidden');$('admin-box').classList.add('hidden');placeFixedSoon();return;}
     ST.dbData=r;var wrap=$('db-wrap');
-    if(r.error){wrap.innerHTML='<div style="padding:18px;color:var(--danger)">加载失败：'+esc(r.error)+'</div>';placeFixedSoon();return;}
+    if(r.error){wrap.innerHTML='<div style="padding:18px;color:var(--danger)">加载失败：'+esc(errText(r.error))+'</div>';placeFixedSoon();return;}
     var cols=r.cols||[],rows=r.rows||[],h='<table><thead><tr><th>操作</th>';
     cols.forEach(function(c){h+='<th>'+esc(c)+'</th>';});h+='</tr></thead><tbody>';
     rows.forEach(function(row,ri){
@@ -1797,7 +1903,7 @@ function loadDbRows(){
     var pg=Math.max(1,Math.ceil((r.total||0)/ST.dbLimit)),cur=Math.floor(ST.dbOffset/ST.dbLimit)+1;
     $('db-info').textContent=esc(r.label||ST.dbTable)+' · 第 '+cur+' / '+pg+' 页 · 共 '+(r.total||0)+' 条';
     $('btn-db-prev').disabled=ST.dbOffset<=0;$('btn-db-next').disabled=ST.dbOffset+ST.dbLimit>=(r.total||0);
-  });
+  }).catch(function(e){$('db-wrap').innerHTML='<div style="padding:18px;color:var(--danger)">加载失败：'+esc(errText(e&&e.message||'NET'))+'</div>';placeFixedSoon();});
 }
 
 function applyTheme(){
@@ -1826,9 +1932,9 @@ function toggleTheme(){
 
 // ---------- 事件绑定 ----------
 function bind(){
-  $('tab-login').addEventListener('click',function(){ST.authMode='login';renderAuth();});
-  $('tab-reg').addEventListener('click',function(){ST.authMode='reg';renderAuth();});
-  $('au-id').addEventListener('input',function(){this.value=this.value.replace(/\D/g,'').slice(0,6);renderAuth();});
+  $('tab-login').addEventListener('click',function(){ST.authMode='login';renderAuth(true);});
+  $('tab-reg').addEventListener('click',function(){ST.authMode='reg';renderAuth(true);});
+  $('au-id').addEventListener('input',function(){this.value=this.value.replace(/\D/g,'').slice(0,6);renderAuth(false);});
   $('btn-auth').addEventListener('click',doAuth);
   ['au-id','au-pin','au-pin2','au-pin-login'].forEach(function(id){$(id).addEventListener('keydown',function(e){if(window.sigKey(e,'Enter',13))doAuth();});});
 
@@ -1884,7 +1990,7 @@ function bind(){
     api('profile',{name:n}).then(function(r){if(!r.error){ST.name=n;$('my-avatar').textContent=n.charAt(0).toUpperCase();toast('昵称已更新');poll();}});
   });
   $('btn-theme').addEventListener('click',function(){toggleTheme();});
-  $('btn-rebackup').addEventListener('click',function(){uploadBackup().then(function(){toast('密钥备份已同步');});});
+  $('btn-rebackup').addEventListener('click',function(){uploadBackup(true).then(function(){toast('密钥备份已同步');});});
   $('btn-logout').addEventListener('click',signOut);
 
   $('btn-admin-entry').addEventListener('click',function(){openAdmin();});
@@ -1893,7 +1999,7 @@ function bind(){
   $('admin-key').addEventListener('keydown',function(e){if(window.sigKey(e,'Enter',13))adminVerify();});
   $('btn-db-refresh').addEventListener('click',loadDbOverview);
   $('btn-db-search').addEventListener('click',function(){ST.dbKw=$('db-kw').value.trim();ST.dbOffset=0;loadDbRows();});
-  $('db-kw').addEventListener('keydown',function(e){if(e.key==='Enter'){ST.dbKw=this.value.trim();ST.dbOffset=0;loadDbRows();}});
+  $('db-kw').addEventListener('keydown',function(e){if(window.sigKey(e,'Enter',13)){ST.dbKw=this.value.trim();ST.dbOffset=0;loadDbRows();}});
   $('btn-db-prev').addEventListener('click',function(){ST.dbOffset=Math.max(0,ST.dbOffset-ST.dbLimit);loadDbRows();});
   $('btn-db-next').addEventListener('click',function(){ST.dbOffset+=ST.dbLimit;loadDbRows();});
   $('btn-db-clear').addEventListener('click',function(){if(!confirm('确定清空表「'+ST.dbTable+'」的全部数据？'))return;dbApi({op:'db_clear',table:ST.dbTable}).then(function(){toast('已清空');ST.dbOffset=0;loadDbOverview();});});
@@ -1936,7 +2042,7 @@ function openAdmin(){
 
 // ---------- 启动 ----------
 ST.theme=ls('sig_theme')||'light';applyTheme();
-bind();bindLayout();placeFixed();renderAuth();
+bind();bindLayout();placeFixed();renderAuth(true);
 var lastId=ls('sig_last');
 if(lastId&&ls('sig_device_'+lastId)){
   loadLocal(lastId).then(function(res){
