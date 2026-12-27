@@ -1,4 +1,6 @@
-
+// Signal-style 1:1 E2EE messenger — Cloudflare Pages Functions + D1
+// 服务端只负责：身份索引、好友关系、预密钥分发、密文中转与阅后焚毁。
+// 所有消息内容、图片、身份私钥均只存在于客户端，服务端无法解密。
 
 const HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
@@ -8,19 +10,27 @@ const HEADERS = {
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
-  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains'
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+'X-Robots-Tag': 'noindex, nofollow, noarchive',
+'Allow': 'GET, POST, OPTIONS'
 };
-const ACTIVE_MS = 60000;              
-const TTL_MS = 6 * 3600 * 1000;      
-const ROOM_IDLE_MS = 24 * 3600 * 1000; 
-const SESSION_MS = 7 * 24 * 3600 * 1000;
-const MAX_BODY = 6 * 1024 * 1024;
-const LOCK_MS = 60000, ADMIN_LOCK_MS = 300000;
-const MAX_FAIL = 5, MAX_CREATE = 30, MAX_ADMIN_FAIL = 3;
-const REG_PER_IP = 3, REG_WINDOW_MS = 3600000, REG_LOCK_MS = 86400000, REG_COOLDOWN_MS = 30000;
-const MAX_ACCOUNTS = 1000, SALT_PER_IP = 40;
-const ADMIN_MD5 = '37af3f10e5252121157b767f8d5ba95a';
 
+const SESSION_MS = 7 * 24 * 3600 * 1000;
+const ADMIN_SESSION_MS = 2 * 3600 * 1000;
+const MAX_BODY = 1800 * 1024;          // 压缩后图片密文上限
+const MAX_BACKUP = 600 * 1024;
+const MSG_TTL_MS = 30 * 24 * 3600 * 1000;
+const DEL_TTL_MS = 7 * 24 * 3600 * 1000;
+const LOCK_MS = 60000, ADMIN_LOCK_MS = 300000;
+const MAX_FAIL = 5, MAX_ADMIN_FAIL = 3;
+const REG_PER_IP = 8, REG_WINDOW_MS = 3600000, REG_LOCK_MS = 86400000, REG_COOLDOWN_MS = 15000;
+const MAX_USERS = 5000, SALT_PER_IP = 60;
+const ADMIN_MD5_FALLBACK = '37af3f10e5252121157b767f8d5ba95a';
+function adminHash(env) {
+  const v = env && env.ADMIN_KEY_HASH ? String(env.ADMIN_KEY_HASH).toLowerCase() : '';
+  return /^[a-f0-9]{32}$/.test(v) ? v : ADMIN_MD5_FALLBACK;
+}
+const TIMERS = [0, 30000, 300000, 3600000, 86400000, 604800000];
 
 const MD5_S = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
 const MD5_K = [];
@@ -60,41 +70,44 @@ function md5(input) {
   return s;
 }
 
-
 const DDL = `
-CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, name TEXT UNIQUE, pwd TEXT, salt TEXT, banned INTEGER DEFAULT 0, created_at INTEGER);
-CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, acc TEXT, created_at INTEGER, expires_at INTEGER);
+CREATE TABLE IF NOT EXISTS users(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, auth_hash TEXT NOT NULL, auth_salt TEXT NOT NULL,
+  backup TEXT NOT NULL DEFAULT '', identity_pub TEXT NOT NULL, identity_dh TEXT NOT NULL,
+  spk_pub TEXT NOT NULL, spk_sig TEXT NOT NULL, spk_id INTEGER NOT NULL DEFAULT 1,
+  opks TEXT NOT NULL DEFAULT '[]', created_at INTEGER, last_seen INTEGER, banned INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, uid TEXT NOT NULL, created_at INTEGER, expires_at INTEGER);
 CREATE TABLE IF NOT EXISTS admin_sessions(token TEXT PRIMARY KEY, created_at INTEGER, expires_at INTEGER);
-CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, created_at INTEGER, last_seen INTEGER, sealed INTEGER DEFAULT 1, epoch INTEGER DEFAULT 1, epoch_bundle TEXT, need_rotate INTEGER DEFAULT 0, persistent INTEGER DEFAULT 0, approval INTEGER DEFAULT 1, owner_acc TEXT, had_multi INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS members(id TEXT PRIMARY KEY, room_id TEXT, name TEXT, joined_at INTEGER, last_seen INTEGER, is_owner INTEGER DEFAULT 0, ecdh_pub TEXT, sign_pub TEXT, bind TEXT, account TEXT, max_n INTEGER DEFAULT 0, join_epoch INTEGER DEFAULT 1);
-CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, room_id TEXT, sender TEXT, epoch INTEGER, kind TEXT, body TEXT, created_at INTEGER, expires_at INTEGER, burn INTEGER DEFAULT 0, recipients TEXT, seq INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS reads(message_id TEXT, member_id TEXT, PRIMARY KEY(message_id, member_id));
+CREATE TABLE IF NOT EXISTS contacts(
+  a TEXT NOT NULL, b TEXT NOT NULL, state INTEGER NOT NULL DEFAULT 0,
+  from_id TEXT NOT NULL, created_at INTEGER, updated_at INTEGER, PRIMARY KEY(a,b)
+);
+CREATE TABLE IF NOT EXISTS conversations(
+  pair TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, timer INTEGER NOT NULL DEFAULT 0,
+  timer_by TEXT DEFAULT '', updated_at INTEGER, last_msg_at INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS messages(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, pair TEXT NOT NULL,
+  sender TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text', body TEXT NOT NULL,
+  created_at INTEGER, expires_at INTEGER, burn_at INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS deletions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, pair TEXT NOT NULL, msg_id TEXT NOT NULL,
+  by TEXT NOT NULL, created_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS limits(k TEXT PRIMARY KEY, n INTEGER, ts INTEGER, locked INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, room_id TEXT, mid TEXT, account TEXT, name TEXT, ecdh_pub TEXT, sign_pub TEXT, bind TEXT, created_at INTEGER, status INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS room_accounts(room_id TEXT, account TEXT, joined_at INTEGER, PRIMARY KEY(room_id, account));
-CREATE INDEX IF NOT EXISTS idx_msg_room ON messages(room_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_mem_room ON members(room_id, last_seen);
-CREATE INDEX IF NOT EXISTS idx_read_msg ON reads(message_id);
-CREATE INDEX IF NOT EXISTS idx_req_room ON requests(room_id, status);
-CREATE INDEX IF NOT EXISTS idx_ra_acc ON room_accounts(account);
+CREATE INDEX IF NOT EXISTS idx_msg_pair ON messages(pair, seq);
+CREATE INDEX IF NOT EXISTS idx_del_pair ON deletions(pair, id);
+CREATE INDEX IF NOT EXISTS idx_sess_uid ON sessions(uid);
+CREATE INDEX IF NOT EXISTS idx_contacts_a ON contacts(a);
+CREATE INDEX IF NOT EXISTS idx_contacts_b ON contacts(b);
 `;
 
-const COLS = [
-  ['rooms','persistent','INTEGER DEFAULT 0'], ['rooms','approval','INTEGER DEFAULT 1'], ['rooms','owner_acc','TEXT'], ['rooms','had_multi','INTEGER DEFAULT 0'],
-  ['members','bind','TEXT'], ['members','account','TEXT'], ['members','max_n','INTEGER DEFAULT 0'], ['members','join_epoch','INTEGER DEFAULT 1'],
-  ['messages','seq','INTEGER DEFAULT 0']
-];
 let ready = false;
 async function init(db) {
   if (ready) return;
   await db.exec(DDL);
-  for (let i = 0; i < COLS.length; i++) {
-    try {
-      const info = await db.prepare('PRAGMA table_info(' + COLS[i][0] + ')').all();
-      const names = (info.results || []).map(function (r) { return r.name; });
-      if (names.indexOf(COLS[i][1]) < 0) await db.prepare('ALTER TABLE ' + COLS[i][0] + ' ADD COLUMN ' + COLS[i][1] + ' ' + COLS[i][2]).run();
-    } catch (e) { }
-  }
   ready = true;
 }
 function ok(o, st) { return new Response(JSON.stringify(o), { status: st || 200, headers: HEADERS }); }
@@ -108,22 +121,25 @@ function rand(n) {
   let s = ''; for (let i = 0; i < n; i++) s += ('0' + b[i].toString(16)).slice(-2);
   return s;
 }
-function code6() {
-  const a = new Uint32Array(1); crypto.getRandomValues(a);
-  return String(100000 + (a[0] % 900000));
-}
 async function sha256hex(str) {
   const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(str)));
   const a = new Uint8Array(d); let s = '';
   for (let i = 0; i < a.length; i++) s += ('0' + a[i].toString(16)).slice(-2);
   return s;
 }
-function parse(s) { try { return JSON.parse(s || '{}') || {}; } catch (e) { return {}; } }
-function arr(s) { try { const a = JSON.parse(s || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
-function codeOK(s) { return typeof s === 'string' && /^\d{6}$/.test(s); }
-function midOK(s) { return typeof s === 'string' && /^[A-Fa-f0-9]{32}$/.test(s); }
-function nameOK(s) { return typeof s === 'string' && /^[A-Za-z0-9_\u4e00-\u9fa5]{2,20}$/.test(s); }
-async function roomOf(db, code) { return db.prepare('SELECT * FROM rooms WHERE id=?').bind(code).first(); }
+function eq(a, b) {
+  a = String(a || ''); b = String(b || '');
+  if (a.length !== b.length) return false;
+  let x = 0; for (let i = 0; i < a.length; i++) x |= (a.charCodeAt(i) ^ b.charCodeAt(i));
+  return x === 0;
+}
+function parse(s, d) { try { const v = JSON.parse(s || ''); return v != null ? v : d; } catch (e) { return d; } }
+function arr(s) { const v = parse(s, []); return Array.isArray(v) ? v : []; }
+function uidOK(s) { return typeof s === 'string' && /^\d{6}$/.test(s); }
+function nameOK(s) { return typeof s === 'string' && s.length >= 1 && s.length <= 24; }
+function hashOK(s) { return typeof s === 'string' && /^[A-Fa-f0-9]{64}$/.test(s); }
+function pairOf(a, b) { return a < b ? a + ':' + b : b + ':' + a; }
+function timerOK(n) { return TIMERS.indexOf(Number(n)) >= 0; }
 
 async function limit(db, k, maxN, winMs) {
   const now = Date.now();
@@ -153,8 +169,8 @@ async function regGuard(db, ip) {
   const now = Date.now(), k = 'regok:' + ip;
   if (await isLocked(db, k, REG_LOCK_MS)) return 'RATE_LIMIT';
   if (await isLocked(db, 'regfail:' + ip, LOCK_MS)) return 'RATE_LIMIT';
-  const total = await db.prepare('SELECT COUNT(*) AS n FROM accounts').first();
-  if (total.n >= MAX_ACCOUNTS) return 'ACCOUNT_LIMIT';
+  const total = await db.prepare('SELECT COUNT(*) AS n FROM users').first();
+  if (total.n >= MAX_USERS) return 'ACCOUNT_LIMIT';
   const r = await db.prepare('SELECT n,ts FROM limits WHERE k=?').bind(k).first();
   if (r && r.ts && now - r.ts < REG_COOLDOWN_MS) return 'RATE_LIMIT';
   if (r && r.ts && now - r.ts < REG_WINDOW_MS && r.n >= REG_PER_IP) {
@@ -169,12 +185,12 @@ async function regSuccess(db, ip) {
   const n = (r && r.ts && now - r.ts < REG_WINDOW_MS ? r.n : 0) + 1;
   await db.prepare('INSERT OR REPLACE INTO limits(k,n,ts,locked) VALUES (?,?,?,?)').bind(k, n, now, n >= REG_PER_IP ? 1 : 0).run();
 }
-async function accOf(db, token) {
+async function userOf(db, token) {
   if (!token) return null;
   const th = await sha256hex(String(token));
-  const s = await db.prepare('SELECT acc,expires_at FROM sessions WHERE token=?').bind(th).first();
+  const s = await db.prepare('SELECT uid,expires_at FROM sessions WHERE token=?').bind(th).first();
   if (!s || s.expires_at < Date.now()) return null;
-  return db.prepare('SELECT * FROM accounts WHERE id=? AND banned=0').bind(s.acc).first();
+  return db.prepare('SELECT * FROM users WHERE id=? AND banned=0').bind(s.uid).first();
 }
 async function adminOf(db, atoken) {
   if (!atoken) return false;
@@ -182,51 +198,38 @@ async function adminOf(db, atoken) {
   const s = await db.prepare('SELECT expires_at FROM admin_sessions WHERE token=?').bind(th).first();
   return !!(s && s.expires_at >= Date.now());
 }
-async function memberOf(db, code, mid) { return db.prepare('SELECT * FROM members WHERE id=? AND room_id=?').bind(mid, code).first(); }
-async function authMember(db, code, mid, acc) {
-  const m = await memberOf(db, code, mid);
-  if (!m || (m.account && m.account !== acc.id)) return null;
-  return m;
+async function newSession(db, uid, now) {
+  const token = rand(32), th = await sha256hex(token);
+  await db.prepare('INSERT INTO sessions(token,uid,created_at,expires_at) VALUES (?,?,?,?)').bind(th, uid, now, now + SESSION_MS).run();
+  return token;
 }
-async function isAdmin(db, r, acc) { return !!(acc && r && r.owner_acc === acc.id); }
-
-async function destroyRoom(db, code) {
-  await db.batch([
-    db.prepare('DELETE FROM reads WHERE message_id IN (SELECT id FROM messages WHERE room_id=?)').bind(code),
-    db.prepare('DELETE FROM messages WHERE room_id=?').bind(code),
-    db.prepare('DELETE FROM members WHERE room_id=?').bind(code),
-    db.prepare('DELETE FROM requests WHERE room_id=?').bind(code),
-    db.prepare('DELETE FROM room_accounts WHERE room_id=?').bind(code),
-    db.prepare('DELETE FROM rooms WHERE id=?').bind(code)
-  ]);
+async function contactOf(db, a, b) {
+  return db.prepare('SELECT * FROM contacts WHERE a=? AND b=?').bind(pairOf(a, b).split(':')[0], pairOf(a, b).split(':')[1]).first();
 }
-async function sweep(db) {
-  const stale = await db.prepare('SELECT id,persistent FROM rooms WHERE last_seen<? AND persistent=0').bind(Date.now() - ROOM_IDLE_MS).all();
-  for (let i = 0; i < stale.results.length; i++) await destroyRoom(db, stale.results[i].id);
-  await db.prepare('DELETE FROM sessions WHERE expires_at<?').bind(Date.now()).run();
-  await db.prepare('DELETE FROM admin_sessions WHERE expires_at<?').bind(Date.now()).run();
+async function convOf(db, a, b) {
+  return db.prepare('SELECT * FROM conversations WHERE pair=?').bind(pairOf(a, b)).first();
+}
+async function ensureConv(db, a, b, now) {
+  const pair = pairOf(a, b);
+  await db.prepare('INSERT OR IGNORE INTO conversations(pair,a,b,timer,timer_by,updated_at,last_msg_at) VALUES (?,?,?,0,\'\',?,0)').bind(pair, pair.split(':')[0], pair.split(':')[1], now).run();
 }
 
-async function ephemeralCheck(db, r) {
-  if (r.persistent) return false;
-  const c = await db.prepare('SELECT COUNT(*) AS n FROM members WHERE room_id=? AND last_seen>=?').bind(r.id, Date.now() - ACTIVE_MS).first();
-  
-  if (c.n === 0 || (r.had_multi && c.n <= 1)) { await destroyRoom(db, r.id); return true; }
-  return false;
+async function cleanup(db, now) {
+  await db.prepare('DELETE FROM messages WHERE expires_at<? OR (burn_at>0 AND burn_at<=?)').bind(now, now).run();
+  await db.prepare('DELETE FROM deletions WHERE created_at<?').bind(now - DEL_TTL_MS).run();
+  await db.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now).run();
+  await db.prepare('DELETE FROM admin_sessions WHERE expires_at<?').bind(now).run();
 }
-
 
 const ADMIN_TABLES = {
-  accounts:       { pk: ['id'], label: '用户账号', order: 'created_at DESC', cols: ['id','name','pwd','salt','banned','created_at'] },
-  rooms:          { pk: ['id'], label: '聊天房间', order: 'last_seen DESC', cols: ['id','created_at','last_seen','sealed','epoch','epoch_bundle','need_rotate','persistent','approval','owner_acc','had_multi'] },
-  messages:       { pk: ['id'], label: '消息密文', order: 'created_at DESC', cols: ['id','room_id','sender','epoch','kind','body','created_at','expires_at','burn','recipients','seq'] },
-  members:        { pk: ['id'], label: '房间成员', order: 'joined_at DESC', cols: ['id','room_id','name','joined_at','last_seen','is_owner','ecdh_pub','sign_pub','bind','account','max_n','join_epoch'] },
-  requests:       { pk: ['id'], label: '加入申请', order: 'created_at DESC', cols: ['id','room_id','mid','account','name','ecdh_pub','sign_pub','bind','created_at','status'] },
-  sessions:       { pk: ['token'], label: '登录会话', order: 'created_at DESC', cols: ['token','acc','created_at','expires_at'] },
-  admin_sessions: { pk: ['token'], label: '管理员会话', order: 'created_at DESC', cols: ['token','created_at','expires_at'] },
-  room_accounts:  { pk: ['room_id','account'], label: '房间归属', order: 'joined_at DESC', cols: ['room_id','account','joined_at'] },
-  reads:          { pk: ['message_id','member_id'], label: '阅读回执', order: '', cols: ['message_id','member_id'] },
-  limits:         { pk: ['k'], label: '限流锁记录', order: 'ts DESC', cols: ['k','n','ts','locked'] }
+  users:         { pk: ['id'], label: '用户身份', order: 'created_at DESC', cols: ['id','name','auth_hash','auth_salt','backup','identity_pub','identity_dh','spk_pub','spk_sig','spk_id','opks','created_at','last_seen','banned'] },
+  contacts:      { pk: ['a','b'], label: '好友关系', order: 'updated_at DESC', cols: ['a','b','state','from_id','created_at','updated_at'] },
+  conversations: { pk: ['pair'], label: '会话配置', order: 'updated_at DESC', cols: ['pair','a','b','timer','timer_by','updated_at','last_msg_at'] },
+  messages:      { pk: ['seq'], label: '加密消息', order: 'created_at DESC', cols: ['seq','id','pair','sender','kind','body','created_at','expires_at','burn_at','read_at'] },
+  deletions:     { pk: ['id'], label: '删除记录', order: 'created_at DESC', cols: ['id','pair','msg_id','by','created_at'] },
+  sessions:      { pk: ['token'], label: '登录会话', order: 'created_at DESC', cols: ['token','uid','created_at','expires_at'] },
+  admin_sessions:{ pk: ['token'], label: '管理员会话', order: 'created_at DESC', cols: ['token','created_at','expires_at'] },
+  limits:        { pk: ['k'], label: '限流记录', order: 'ts DESC', cols: ['k','n','ts','locked'] }
 };
 function qi(id) { return '"' + String(id).replace(/"/g, '""') + '"'; }
 function safeIdent(s) { return /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(String(s)); }
@@ -235,10 +238,6 @@ async function userTableNames(db) {
     const r = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").all();
     return (r.results || []).map(function (x) { return String(x.name); }).filter(safeIdent);
   } catch (e) { return Object.keys(ADMIN_TABLES); }
-}
-async function tableInfo(db, t) {
-  const r = await db.prepare('PRAGMA table_info(' + qi(t) + ')').all();
-  return r.results || [];
 }
 async function softRun(db, sql, params) {
   try {
@@ -250,28 +249,28 @@ async function softRun(db, sql, params) {
 async function execRowDelete(db, table, k) {
   k = k || {};
   if (!safeIdent(table)) return;
-  // 通用 rowid 删除（用于非业务级联表，最稳妥）
-  if (table !== 'rooms' && table !== 'accounts' && table !== 'messages' && k.__rid != null && isFinite(Number(k.__rid))) {
+  if (table !== 'users' && table !== 'messages' && k.__rid != null && isFinite(Number(k.__rid))) {
     await db.prepare('DELETE FROM ' + qi(table) + ' WHERE rowid=?').bind(Math.floor(Number(k.__rid))).run();
     return;
   }
-  if (table === 'rooms') {
-    let id = k.id != null ? String(k.id) : '';
-    if (!id && k.__rid != null) { const row = await db.prepare('SELECT id FROM rooms WHERE rowid=?').bind(Math.floor(Number(k.__rid))).first(); if (row) id = String(row.id); }
-    if (id) { await destroyRoom(db, id); return; }
-  }
-  if (table === 'accounts') {
+  if (table === 'users') {
     const id = String(k.id || ''); if (!id) return;
-    await softRun(db, 'DELETE FROM sessions WHERE acc=?', [id]);
-    await softRun(db, 'DELETE FROM room_accounts WHERE account=?', [id]);
-    await softRun(db, 'UPDATE rooms SET owner_acc=NULL WHERE owner_acc=?', [id]);
-    await db.prepare('DELETE FROM accounts WHERE id=?').bind(id).run();
+    const cs = await db.prepare("SELECT a,b FROM contacts WHERE a=? OR b=?").bind(id, id).all();
+    for (let i = 0; i < cs.results.length; i++) {
+      const p = pairOf(cs.results[i].a, cs.results[i].b);
+      await softRun(db, 'DELETE FROM messages WHERE pair=?', [p]);
+      await softRun(db, 'DELETE FROM deletions WHERE pair=?', [p]);
+      await softRun(db, 'DELETE FROM conversations WHERE pair=?', [p]);
+    }
+    await softRun(db, 'DELETE FROM contacts WHERE a=? OR b=?', [id, id]);
+    await softRun(db, 'DELETE FROM sessions WHERE uid=?', [id]);
+    await db.prepare('DELETE FROM users WHERE id=?').bind(id).run();
     return;
   }
   if (table === 'messages') {
-    const id = String(k.id || ''); if (!id) return;
-    await softRun(db, 'DELETE FROM reads WHERE message_id=?', [id]);
-    await db.prepare('DELETE FROM messages WHERE id=?').bind(id).run();
+    const seq = Number(k.seq);
+    if (!isFinite(seq)) return;
+    await db.prepare('DELETE FROM messages WHERE seq=?').bind(Math.floor(seq)).run();
     return;
   }
   const cfg = ADMIN_TABLES[table];
@@ -284,22 +283,22 @@ async function execRowDelete(db, table, k) {
 }
 async function execClearTable(db, table) {
   if (!safeIdent(table)) return;
-  if (table === 'rooms') {
-    const aux = ['reads', 'messages', 'members', 'requests', 'room_accounts'];
-    for (let i = 0; i < aux.length; i++) await softRun(db, 'DELETE FROM ' + aux[i]);
-  } else if (table === 'accounts') {
+  if (table === 'users') {
     await softRun(db, 'DELETE FROM sessions');
-    await softRun(db, 'DELETE FROM room_accounts');
-    await softRun(db, 'UPDATE rooms SET owner_acc=NULL');
-  } else if (table === 'messages') {
-    await softRun(db, 'DELETE FROM reads');
+    await softRun(db, 'DELETE FROM messages');
+    await softRun(db, 'DELETE FROM deletions');
+    await softRun(db, 'DELETE FROM conversations');
+    await softRun(db, 'DELETE FROM contacts');
+  } else if (table === 'contacts' || table === 'conversations') {
+    await softRun(db, 'DELETE FROM messages');
+    await softRun(db, 'DELETE FROM deletions');
   }
   await db.prepare('DELETE FROM ' + qi(table)).run();
 }
 
 export async function onRequest(context) {
   const request = context.request;
-  const db = context.env.DB;   
+  const db = context.env.DB;
   if (!db) return fail('DB_UNBOUND', 500);
   try {
     await init(db);
@@ -313,83 +312,295 @@ export async function onRequest(context) {
       const u = new URL(request.url);
       u.searchParams.forEach(function (v, k) { b[k] = v; });
     } else return fail('METHOD', 405);
-    const action = String(b.action || 'health');
-    const code = String(b.code || ''), mid = String(b.mid || ''), now = Date.now();
-    const cip = String((request.headers && request.headers.get && request.headers.get('CF-Connecting-IP')) || 'unknown');
-    if (action === 'health') return ok({ ok: true, ts: now, db: 'simi', ver: 'v4-telegram' });
 
-    
+    const action = String(b.action || 'health');
+    const now = Date.now();
+    const cip = String((request.headers && request.headers.get && request.headers.get('CF-Connecting-IP')) || 'unknown');
+    if (action === 'health') return ok({ ok: true, ts: now, ver: 'signal-1:1-v1' });
+
+    // ---- 身份注册 / 登录（6 位自定义 ID + 本地 PBKDF2 恢复口令） ----
     if (action === 'salt') {
       if (!await limit(db, 'salt:' + cip, SALT_PER_IP, LOCK_MS)) return fail('RATE_LIMIT', 429);
-      const name = String(b.name || '');
-      const a = await db.prepare('SELECT salt FROM accounts WHERE name=?').bind(name).first();
-      return ok({ salt: a ? a.salt : await sha256hex('nodecrypt/salt/v4:' + name).then(function (s) { return s.slice(0, 32); }) });
+      if (!uidOK(String(b.id || ''))) return fail('BAD_ID');
+      return ok({ salt: (await sha256hex('siglock/salt/v1:' + String(b.id))).slice(0, 32) });
     }
     if (action === 'register') {
       if (await isLocked(db, 'regfail:' + cip, LOCK_MS)) return fail('RATE_LIMIT', 429);
-      const name = String(b.name || ''), cred = String(b.cred || ''), salt = String(b.salt || '');
-      const expectSalt = (await sha256hex('nodecrypt/salt/v4:' + name)).slice(0, 32);
-      if (!nameOK(name) || !/^[A-Fa-f0-9]{64}$/.test(cred) || salt !== expectSalt) {
+      const id = String(b.id || ''), name = String(b.name || '').trim();
+      const authHash = String(b.auth_hash || ''), salt = String(b.auth_salt || '');
+      const identityPub = String(b.identity_pub || ''), identityDh = String(b.identity_dh || '');
+      const spkPub = String(b.spk_pub || ''), spkSig = String(b.spk_sig || ''), spkId = Number(b.spk_id) || 1;
+      const opks = Array.isArray(b.opks) ? b.opks.slice(0, 40) : [];
+      const backup = String(b.backup || '');
+      const expectSalt = (await sha256hex('siglock/salt/v1:' + id)).slice(0, 32);
+      if (!uidOK(id) || !nameOK(name) || !hashOK(authHash) || salt !== expectSalt ||
+          !identityPub || !identityDh || !spkPub || !spkSig || opks.length < 1 ||
+          identityPub.length > 600 || identityDh.length > 600 || spkPub.length > 600 || spkSig.length > 300 ||
+          backup.length > MAX_BACKUP) {
         await lockHit(db, 'regfail:' + cip, MAX_FAIL, LOCK_MS);
         return fail('BAD_INPUT');
       }
+      for (let i = 0; i < opks.length; i++) {
+        if (!opks[i] || !Number.isInteger(Number(opks[i].id)) || !String(opks[i].pub || '').startsWith('{')) {
+          await lockHit(db, 'regfail:' + cip, MAX_FAIL, LOCK_MS);
+          return fail('BAD_INPUT');
+        }
+      }
       const g = await regGuard(db, cip);
       if (g) return fail(g, 429);
-      const ex = await db.prepare('SELECT id FROM accounts WHERE name=?').bind(name).first();
-      if (ex) { await lockHit(db, 'regfail:' + cip, MAX_FAIL, LOCK_MS); return fail('NAME_TAKEN', 409); }
-      const id = rand(16), pwd = await sha256hex(cred);
-      await db.prepare('INSERT INTO accounts(id,name,pwd,salt,banned,created_at) VALUES (?,?,?,?,0,?)').bind(id, name, pwd, salt, now).run();
+      const ex = await db.prepare('SELECT id FROM users WHERE id=?').bind(id).first();
+      if (ex) { await lockHit(db, 'regfail:' + cip, MAX_FAIL, LOCK_MS); return fail('ID_TAKEN', 409); }
+      await db.prepare('INSERT INTO users(id,name,auth_hash,auth_salt,backup,identity_pub,identity_dh,spk_pub,spk_sig,spk_id,opks,created_at,last_seen,banned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0)')
+        .bind(id, name, authHash, salt, backup, identityPub, identityDh, spkPub, spkSig, spkId, JSON.stringify(opks), now, now).run();
       await regSuccess(db, cip);
-      const token = rand(32), th = await sha256hex(token);
-      await db.prepare('INSERT INTO sessions(token,acc,created_at,expires_at) VALUES (?,?,?,?)').bind(th, id, now, now + SESSION_MS).run();
-      return ok({ token: token, acc: id, name: name });
+      const token = await newSession(db, id, now);
+      return ok({ token: token, id: id, name: name });
     }
-    if (action === 'auth') {
-      const name = String(b.name || ''), cred = String(b.cred || '');
-      if (await isLocked(db, 'login:' + name, LOCK_MS)) return fail('RATE_LIMIT', 429);
-      const a = await db.prepare('SELECT * FROM accounts WHERE name=?').bind(name).first();
-      if (!a || a.banned || (await sha256hex(cred)) !== a.pwd) {
-        await lockHit(db, 'login:' + name, MAX_FAIL, LOCK_MS);
-        return fail(a && a.banned ? 'BANNED' : 'BAD_CRED', 401);
+    if (action === 'login') {
+      const id = String(b.id || ''), authHash = String(b.auth_hash || '');
+      if (!uidOK(id) || !hashOK(authHash)) return fail('BAD_INPUT');
+      if (await isLocked(db, 'login:' + id, LOCK_MS)) return fail('RATE_LIMIT', 429);
+      const u = await db.prepare('SELECT * FROM users WHERE id=?').bind(id).first();
+      if (!u || u.banned || !eq(authHash, u.auth_hash)) {
+        await lockHit(db, 'login:' + id, MAX_FAIL, LOCK_MS);
+        return fail(u && u.banned ? 'BANNED' : 'BAD_CRED', 401);
       }
-      await clearLimit(db, 'login:' + name);
-      const token = rand(32), th = await sha256hex(token);
-      await db.prepare('INSERT INTO sessions(token,acc,created_at,expires_at) VALUES (?,?,?,?)').bind(th, a.id, now, now + SESSION_MS).run();
-      return ok({ token: token, acc: a.id, name: a.name });
+      await clearLimit(db, 'login:' + id);
+      await db.prepare('UPDATE users SET last_seen=? WHERE id=?').bind(now, id).run();
+      const token = await newSession(db, id, now);
+      return ok({ token: token, id: u.id, name: u.name, backup: u.backup, identity_pub: u.identity_pub, identity_dh: u.identity_dh });
     }
-    if (action === 'me' || action === 'myrooms' || action === 'logout') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
+    if (action === 'me' || action === 'logout' || action === 'backup' || action === 'profile') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
       if (action === 'logout') {
         await db.prepare('DELETE FROM sessions WHERE token=?').bind(await sha256hex(String(b.token))).run();
         return ok({ ok: true });
       }
-      if (action === 'me') return ok({ acc: acc.id, name: acc.name, banned: !!acc.banned });
-      const rs = await db.prepare('SELECT r.id,r.created_at,r.last_seen,r.persistent,r.approval,r.owner_acc FROM room_accounts ra JOIN rooms r ON r.id=ra.room_id WHERE ra.account=? AND r.persistent=1 ORDER BY r.last_seen DESC').bind(acc.id).all();
-      return ok({ rooms: rs.results });
+      if (action === 'me') return ok({ id: u.id, name: u.name, banned: !!u.banned, identity_pub: u.identity_pub, identity_dh: u.identity_dh });
+      if (action === 'backup') {
+        const backup = String(b.backup || '');
+        if (backup.length > MAX_BACKUP) return fail('TOO_LARGE', 413);
+        await db.prepare('UPDATE users SET backup=? WHERE id=?').bind(backup, u.id).run();
+        return ok({ ok: true });
+      }
+      const name = String(b.name || '').trim();
+      if (!nameOK(name)) return fail('BAD_INPUT');
+      await db.prepare('UPDATE users SET name=? WHERE id=?').bind(name, u.id).run();
+      return ok({ ok: true, name: name });
     }
 
-    
+    // ---- 预密钥（X3DH 初始化） ----
+    if (action === 'prekey') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
+      const uid = String(b.uid || '');
+      if (!uidOK(uid)) return fail('BAD_ID');
+      const t = await db.prepare('SELECT id,name,identity_pub,identity_dh,spk_pub,spk_sig,spk_id,opks,banned FROM users WHERE id=?').bind(uid).first();
+      if (!t || t.banned) return fail('NO_USER', 404);
+      const list = arr(t.opks);
+      let opk = null;
+      if (list.length) {
+        // 拒绝采样消除取模偏差，保证每个一次性预密钥被等概率分发
+        const n = list.length, lim = Math.floor(0x100000000 / n) * n;
+        let r = 0;
+        do { r = crypto.getRandomValues(new Uint32Array(1))[0]; } while (r >= lim);
+        opk = list.splice(r % n, 1)[0];
+      }
+      await db.prepare('UPDATE users SET opks=? WHERE id=?').bind(JSON.stringify(list), uid).run();
+      return ok({ id: t.id, name: t.name, identity_pub: t.identity_pub, identity_dh: t.identity_dh,
+        spk_pub: t.spk_pub, spk_sig: t.spk_sig, spk_id: t.spk_id, opk: opk, low: list.length < 5 });
+    }
+    if (action === 'upload_prekeys') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
+      const incoming = Array.isArray(b.opks) ? b.opks.slice(0, 30) : [];
+      if (!incoming.length) return fail('BAD_INPUT');
+      const cur = arr(u.opks), seen = {};
+      cur.forEach(function (x) { seen[Number(x.id)] = 1; });
+      for (let i = 0; i < incoming.length; i++) {
+        const o = incoming[i];
+        if (o && Number.isInteger(Number(o.id)) && String(o.pub || '').startsWith('{') && !seen[Number(o.id)]) {
+          cur.push({ id: Number(o.id), pub: String(o.pub) }); seen[Number(o.id)] = 1;
+        }
+      }
+      await db.prepare('UPDATE users SET opks=? WHERE id=?').bind(JSON.stringify(cur.slice(-60)), u.id).run();
+      return ok({ ok: true, count: cur.length });
+    }
+    if (action === 'rotate_spk') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
+      const spkPub = String(b.spk_pub || ''), spkSig = String(b.spk_sig || ''), spkId = Number(b.spk_id) || 0;
+      if (!spkPub || !spkSig || spkId <= Number(u.spk_id)) return fail('BAD_INPUT');
+      await db.prepare('UPDATE users SET spk_pub=?,spk_sig=?,spk_id=? WHERE id=?').bind(spkPub, spkSig, spkId, u.id).run();
+      return ok({ ok: true, spk_id: spkId });
+    }
+
+    // ---- 好友关系 ----
+    if (action === 'friends') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
+      const rows = await db.prepare("SELECT c.*, CASE WHEN c.a=? THEN c.b ELSE c.a END AS fid, conv.timer, conv.timer_by, conv.last_msg_at, p.name, p.identity_pub, p.banned FROM contacts c LEFT JOIN users p ON p.id=(CASE WHEN c.a=? THEN c.b ELSE c.a END) LEFT JOIN conversations conv ON conv.pair=(c.a||':'||c.b) WHERE c.a=? OR c.b=? ORDER BY COALESCE(conv.last_msg_at,c.updated_at) DESC")
+        .bind(u.id, u.id, u.id, u.id).all();
+      const list = (rows.results || []).map(function (r) {
+        return { id: r.fid, name: r.name || r.fid, state: r.state, from_id: r.from_id, timer: Number(r.timer) || 0,
+          timer_by: r.timer_by || '', last_msg_at: Number(r.last_msg_at) || 0, created_at: r.created_at,
+          identity_pub: r.identity_pub || '', banned: !!r.banned };
+      });
+      return ok({ friends: list, now: now });
+    }
+    if (action === 'friend_add' || action === 'friend_accept' || action === 'friend_remove') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
+      const fid = String(b.uid || '');
+      if (!uidOK(fid) || fid === u.id) return fail('BAD_ID');
+      const t = await db.prepare('SELECT id,banned FROM users WHERE id=?').bind(fid).first();
+      if (!t || t.banned) return fail('NO_USER', 404);
+      const c = await contactOf(db, u.id, fid);
+      if (action === 'friend_add') {
+        if (c) {
+          if (c.state === 1) return ok({ ok: true, state: 1 });
+          if (c.state === 2) return fail('BLOCKED', 403);
+          if (c.from_id !== u.id) {
+            // 回应对方的好友申请：直接添加即为接受
+            await db.batch([
+              db.prepare('UPDATE contacts SET state=1,updated_at=? WHERE a=? AND b=?').bind(now, c.a, c.b),
+              db.prepare('INSERT OR IGNORE INTO conversations(pair,a,b,timer,timer_by,updated_at,last_msg_at) VALUES (?,?,?,0,\'\',?,0)').bind(pairOf(u.id, fid), c.a, c.b, now)
+            ]);
+            return ok({ ok: true, state: 1, accepted: true });
+          }
+          return ok({ ok: true, state: 0, pending: true });
+        }
+        const p = pairOf(u.id, fid), pair = p.split(':');
+        await db.batch([
+          db.prepare('INSERT INTO contacts(a,b,state,from_id,created_at,updated_at) VALUES (?,?,0,?,?,?)').bind(pair[0], pair[1], u.id, now, now),
+          db.prepare('INSERT OR IGNORE INTO conversations(pair,a,b,timer,timer_by,updated_at,last_msg_at) VALUES (?,?,?,0,\'\',?,0)').bind(p, pair[0], pair[1], now)
+        ]);
+        return ok({ ok: true, state: 0, pending: true });
+      }
+      if (action === 'friend_accept') {
+        if (!c || c.state !== 0 || c.from_id === u.id) return fail('NO_REQUEST', 404);
+        await db.prepare('UPDATE contacts SET state=1,updated_at=? WHERE a=? AND b=?').bind(now, c.a, c.b).run();
+        await ensureConv(db, u.id, fid, now);
+        return ok({ ok: true, state: 1 });
+      }
+      if (!c) return ok({ ok: true });
+      const p = pairOf(u.id, fid);
+      await db.batch([
+        db.prepare('DELETE FROM contacts WHERE a=? AND b=?').bind(c.a, c.b),
+        db.prepare('DELETE FROM conversations WHERE pair=?').bind(p),
+        db.prepare('DELETE FROM messages WHERE pair=?').bind(p),
+        db.prepare('DELETE FROM deletions WHERE pair=?').bind(p)
+      ]);
+      return ok({ ok: true, removed: true });
+    }
+    if (action === 'timer') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
+      const fid = String(b.uid || ''), tm = Number(b.timer);
+      if (!uidOK(fid) || !timerOK(tm)) return fail('BAD_INPUT');
+      const c = await contactOf(db, u.id, fid);
+      if (!c || c.state !== 1) return fail('NO_FRIEND', 403);
+      await db.prepare('UPDATE conversations SET timer=?,timer_by=?,updated_at=? WHERE pair=?').bind(tm, u.id, now, pairOf(u.id, fid)).run();
+      return ok({ ok: true, timer: tm, timer_by: u.id });
+    }
+
+    // ---- 单聊消息 ----
+    if (action === 'send') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
+      const fid = String(b.uid || ''), body = String(b.body || '');
+      // 服务端只看到不透明密文封套：kind / ttl 属于密文头，已由客户端 AES-GCM AAD 认证，不再作为明文元数据接收
+      const ttl = b.ttl === undefined ? 0 : Number(b.ttl);
+      if (!uidOK(fid) || !body || body.length > MAX_BODY || !timerOK(ttl)) return fail('BAD_INPUT');
+      const c = await contactOf(db, u.id, fid);
+      if (!c || c.state !== 1) return fail('NO_FRIEND', 403);
+      const pair = pairOf(u.id, fid), id = rand(16);
+      await db.batch([
+        db.prepare('INSERT INTO messages(id,pair,sender,kind,body,created_at,expires_at,burn_at,read_at) VALUES (?,?,?,?,?,?,?,0,0)')
+          .bind(id, pair, u.id, 'msg', body, now, now + MSG_TTL_MS),
+        db.prepare('UPDATE conversations SET last_msg_at=? WHERE pair=?').bind(now, pair)
+      ]);
+      return ok({ ok: true, id: id, created_at: now, now: now });
+    }
+    if (action === 'poll') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
+      await cleanup(db, now);
+      await db.prepare('UPDATE users SET last_seen=? WHERE id=?').bind(now, u.id).run();
+      const since = Math.max(0, Math.floor(Number(b.since) || 0));
+      const dsince = Math.max(0, Math.floor(Number(b.dsince) || 0));
+      const cs = await db.prepare("SELECT c.*, CASE WHEN c.a=? THEN c.b ELSE c.a END AS fid, conv.timer, conv.timer_by, conv.last_msg_at, p.name, p.identity_pub FROM contacts c LEFT JOIN users p ON p.id=(CASE WHEN c.a=? THEN c.b ELSE c.a END) LEFT JOIN conversations conv ON conv.pair=(c.a||':'||c.b) WHERE c.a=? OR c.b=? ORDER BY COALESCE(conv.last_msg_at,c.updated_at) DESC")
+        .bind(u.id, u.id, u.id, u.id).all();
+      const contacts = (cs.results || []).map(function (r) {
+        return { id: r.fid, name: r.name || r.fid, state: r.state, from_id: r.from_id, timer: Number(r.timer) || 0,
+          timer_by: r.timer_by || '', last_msg_at: Number(r.last_msg_at) || 0, identity_pub: r.identity_pub || '' };
+      });
+      const ms = await db.prepare('SELECT seq,id,pair,sender,body,created_at,burn_at,read_at FROM messages WHERE (pair LIKE ? OR pair LIKE ?) AND seq>? ORDER BY seq ASC LIMIT 120')
+        .bind(u.id + ':%', '%:' + u.id, since).all();
+      const ds = await db.prepare('SELECT id,pair,msg_id,by,created_at FROM deletions WHERE (pair LIKE ? OR pair LIKE ?) AND id>? ORDER BY id ASC LIMIT 120')
+        .bind(u.id + ':%', '%:' + u.id, dsince).all();
+      let cursor = since, dcursor = dsince;
+      const messages = (ms.results || []).map(function (m) {
+        if (m.seq > cursor) cursor = m.seq;
+        return { seq: m.seq, id: m.id, pair: m.pair, sender: m.sender, body: m.body,
+          created_at: m.created_at, burn_at: Number(m.burn_at) || 0, read_at: Number(m.read_at) || 0 };
+      });
+      const deletions = (ds.results || []).map(function (d) {
+        if (d.id > dcursor) dcursor = d.id;
+        return { id: d.id, pair: d.pair, msg_id: d.msg_id, by: d.by, created_at: d.created_at };
+      });
+      return ok({ contacts: contacts, messages: messages, deletions: deletions, cursor: cursor, dcursor: dcursor, now: now });
+    }
+    if (action === 'read') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
+      const ids = Array.isArray(b.ids) ? b.ids.slice(0, 80) : [];
+      const ttl = Number(b.ttl) || 0;
+      if (!timerOK(ttl)) return fail('BAD_INPUT');
+      const burnAt = ttl > 0 ? now + ttl : 0;
+      for (let i = 0; i < ids.length; i++) {
+        const id = String(ids[i]);
+        await db.prepare('UPDATE messages SET read_at=?,burn_at=? WHERE id=? AND sender<>? AND (pair LIKE ? OR pair LIKE ?) AND read_at=0 AND burn_at=0')
+          .bind(now, burnAt, id, u.id, u.id + ':%', '%:' + u.id).run();
+      }
+      return ok({ ok: true, now: now, burn_at: burnAt });
+    }
+    if (action === 'delete') {
+      const u = await userOf(db, b.token);
+      if (!u) return fail('NO_AUTH', 401);
+      const id = String(b.id || '');
+      const m = await db.prepare('SELECT id,pair,sender FROM messages WHERE id=?').bind(id).first();
+      if (!m) return ok({ ok: true });
+      if (m.sender !== u.id || m.pair.split(':').indexOf(u.id) < 0) return fail('NOT_OWNER', 403);
+      await db.batch([
+        db.prepare('INSERT INTO deletions(pair,msg_id,by,created_at) VALUES (?,?,?,?)').bind(m.pair, id, u.id, now),
+        db.prepare('DELETE FROM messages WHERE id=?').bind(id)
+      ]);
+      return ok({ ok: true, id: id });
+    }
+
+    // ---- 平台管理员模式（md5('410329')） ----
     if (action === 'admin') {
       const op = String(b.op || '');
       if (op === 'verify') {
-        
-        const ip = String((request.headers && request.headers.get && request.headers.get('CF-Connecting-IP')) || 'unknown');
-        const lk = 'adminkey:' + ip;
+        const lk = 'adminkey:' + cip;
         if (await isLocked(db, lk, ADMIN_LOCK_MS)) return fail('RATE_LIMIT', 429);
-        if (md5(String(b.key || '')) !== ADMIN_MD5) {
+        const key = String(b.key || '');
+        const ahash = adminHash(context.env);
+        if (md5(key) !== ahash && key !== ahash) {
           await lockHit(db, lk, MAX_ADMIN_FAIL, ADMIN_LOCK_MS);
           return fail('BAD_KEY', 401);
         }
         await clearLimit(db, lk);
         const atoken = rand(32), th = await sha256hex(atoken);
-        await db.prepare('INSERT INTO admin_sessions(token,created_at,expires_at) VALUES (?,?,?)').bind(th, now, now + 3600000).run();
+        await db.prepare('INSERT INTO admin_sessions(token,created_at,expires_at) VALUES (?,?,?)').bind(th, now, now + ADMIN_SESSION_MS).run();
         return ok({ atoken: atoken });
       }
       if (!await adminOf(db, b.atoken)) return fail('NO_ADMIN', 401);
       if (op === 'list') {
-        const rs = await db.prepare('SELECT id,name,banned,created_at FROM accounts ORDER BY created_at DESC LIMIT 200').all();
-        return ok({ accounts: rs.results });
+        const rs = await db.prepare('SELECT id,name,banned,created_at FROM users ORDER BY created_at DESC LIMIT 300').all();
+        return ok({ users: rs.results });
       }
       if (op === 'db_overview' || op === 'db_rows' || op === 'db_delete' || op === 'db_clear') {
         try {
@@ -414,22 +625,21 @@ export async function onRequest(context) {
             const tname = String(b.table || '');
             if (!safeIdent(tname)) return fail('BAD_TABLE', 400);
             const cfg = ADMIN_TABLES[tname] || null;
-            const info = await tableInfo(db, tname);
-            if (!info.length) return fail('NO_TABLE', 404);
-            const realNames = info.map(function (x) { return String(x.name); });
+            const info = await db.prepare('PRAGMA table_info(' + qi(tname) + ')').all();
+            const rowsInfo = info.results || [];
+            if (!rowsInfo.length) return fail('NO_TABLE', 404);
+            const realNames = rowsInfo.map(function (x) { return String(x.name); });
             const cols = [];
             if (cfg) for (let i = 0; i < cfg.cols.length; i++) if (realNames.indexOf(cfg.cols[i]) >= 0) cols.push(cfg.cols[i]);
             for (let i = 0; i < realNames.length; i++) if (cols.indexOf(realNames[i]) < 0) cols.push(realNames[i]);
             let pk = cfg ? cfg.pk.filter(function (c) { return realNames.indexOf(c) >= 0; }) : [];
-            if (!pk.length) {
-              pk = info.filter(function (x) { return Number(x.pk) > 0; }).sort(function (a, b) { return Number(a.pk) - Number(b.pk); }).map(function (x) { return String(x.name); });
-            }
+            if (!pk.length) pk = rowsInfo.filter(function (x) { return Number(x.pk) > 0; }).sort(function (a, c) { return Number(a.pk) - Number(c.pk); }).map(function (x) { return String(x.name); });
             let orderSql = '';
             if (cfg && cfg.order) {
               const op1 = cfg.order.split(/\s+/);
               if (op1[0] && realNames.indexOf(op1[0]) >= 0) orderSql = ' ORDER BY ' + qi(op1[0]) + (String(op1[1]).toUpperCase() === 'DESC' ? ' DESC' : ' ASC');
             }
-            const lim = Math.max(1, Math.min(200, Math.floor(Number(b.limit) || 40)));
+            const lim = Math.max(1, Math.min(200, Math.floor(Number(b.limit) || 30)));
             const off = Math.max(0, Math.floor(Number(b.offset) || 0));
             const kw = String(b.kw || '').slice(0, 80).trim();
             let where = '', binds = [];
@@ -437,7 +647,6 @@ export async function onRequest(context) {
               where = ' WHERE ' + cols.map(function (c) { return 'CAST(' + qi(c) + ' AS TEXT) LIKE ?'; }).join(' OR ');
               for (let i = 0; i < cols.length; i++) binds.push('%' + kw + '%');
             }
-            // LIMIT/OFFSET 为已强制取整钳制的安全整数，内联避免 D1 参数绑定兼容问题
             const tail = where + orderSql + ' LIMIT ' + lim + ' OFFSET ' + off;
             const selCols = cols.map(function (c) { return qi(c); }).join(',');
             let rr = null, hasRid = true;
@@ -455,7 +664,8 @@ export async function onRequest(context) {
             let cq = db.prepare('SELECT COUNT(*) AS n FROM ' + qi(tname) + where);
             for (let i = 0; i < binds.length; i++) cq = cq.bind(binds[i]);
             const cr = await cq.first();
-            return ok({ name: tname, label: cfg ? cfg.label : tname, pk: pk, cols: cols, rows: rr.results || [], total: Number((cr && cr.n) || 0), limit: lim, offset: off, now: now });
+            return ok({ name: tname, label: cfg ? cfg.label : tname, pk: pk, cols: cols, rows: rr.results || [],
+              total: Number((cr && cr.n) || 0), limit: lim, offset: off, now: now });
           }
           if (op === 'db_delete') {
             const tname = String(b.table || '');
@@ -475,7 +685,6 @@ export async function onRequest(context) {
               const rawNames = await userTableNames(db);
               const allNames = rawNames.filter(function (nm) { return nm !== 'admin_sessions'; });
               for (let i = 0; i < allNames.length; i++) { try { await execClearTable(db, allNames[i]); } catch (eC) { } }
-              // 二次兜底：确保每张表都清空（保留管理员会话以免当前操作掉线）
               for (let i = 0; i < allNames.length; i++) await softRun(db, 'DELETE FROM ' + qi(allNames[i]));
               return ok({ ok: true });
             }
@@ -487,291 +696,17 @@ export async function onRequest(context) {
           return fail('DB_QUERY_FAIL', 500, { detail: String(eQ && (eQ.message || eQ)).slice(0, 200) });
         }
       }
-      const acc = String(b.acc || '');
+      const uid = String(b.uid || '');
       if (op === 'ban' || op === 'unban') {
-        await db.prepare('UPDATE accounts SET banned=? WHERE id=?').bind(op === 'ban' ? 1 : 0, acc).run();
+        await db.prepare('UPDATE users SET banned=? WHERE id=?').bind(op === 'ban' ? 1 : 0, uid).run();
+        if (op === 'ban') await softRun(db, 'DELETE FROM sessions WHERE uid=?', [uid]);
         return ok({ ok: true });
       }
       if (op === 'delete') {
-        await db.batch([
-          db.prepare('DELETE FROM sessions WHERE acc=?').bind(acc),
-          db.prepare('DELETE FROM room_accounts WHERE account=?').bind(acc),
-          db.prepare('UPDATE rooms SET owner_acc=NULL WHERE owner_acc=?').bind(acc),
-          db.prepare('DELETE FROM accounts WHERE id=?').bind(acc)
-        ]);
+        await execRowDelete(db, 'users', { id: uid });
         return ok({ ok: true });
       }
       return fail('UNKNOWN_OP', 404);
-    }
-
-    
-    if (action === 'create') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
-      if (!await limit(db, 'create:' + acc.id, MAX_CREATE, LOCK_MS)) return fail('RATE_LIMIT', 429);
-      await sweep(db);
-      let fresh = '', i;
-      for (i = 0; i < 40; i++) { const c = code6(); if (!await roomOf(db, c)) { fresh = c; break; } }
-      if (!fresh) return fail('CODE_POOL_FULL', 503);
-      const persistent = b.persistent ? 1 : 0, approval = b.approval === false ? 0 : 1;
-      await db.prepare('INSERT INTO rooms(id,created_at,last_seen,sealed,epoch,epoch_bundle,need_rotate,persistent,approval,owner_acc) VALUES (?,?,?,1,1,?,0,?,?,?)')
-        .bind(fresh, now, now, '', persistent, approval, acc.id).run();
-      await db.prepare('INSERT OR IGNORE INTO room_accounts(room_id,account,joined_at) VALUES (?,?,?)').bind(fresh, acc.id, now).run();
-      return ok({ code: fresh, epoch: 1, persistent: !!persistent, approval: !!approval, owner: true, now: now });
-    }
-    if (action === 'join') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
-      if (!codeOK(code) || !midOK(mid)) return fail('BAD_ID');
-      if (await isLocked(db, 'join:' + code, LOCK_MS)) return fail('RATE_LIMIT', 429);
-      const r = await roomOf(db, code);
-      if (!r) { await lockHit(db, 'join:' + code, MAX_FAIL, LOCK_MS); return fail('NO_ROOM', 404); }
-      await clearLimit(db, 'join:' + code);
-      const ex = await memberOf(db, code, mid);
-      if (ex && ex.account && ex.account !== acc.id) return fail('IDENTITY_CONFLICT', 403);
-      const reqRow = await db.prepare('SELECT id,account FROM requests WHERE room_id=? AND mid=? AND status=0').bind(code, mid).first();
-      if (reqRow && reqRow.account && reqRow.account !== acc.id) return fail('IDENTITY_CONFLICT', 403);
-      if (!ex && r.approval && !(await isAdmin(db, r, acc))) {
-        if (reqRow) {
-          await db.prepare('UPDATE requests SET name=?,ecdh_pub=?,sign_pub=?,bind=?,created_at=? WHERE id=?')
-            .bind(String(b.name || ''), String(b.ecdhPub || ''), String(b.signPub || ''), String(b.bind || ''), now, reqRow.id).run();
-        } else {
-          await db.prepare('INSERT INTO requests(id,room_id,mid,account,name,ecdh_pub,sign_pub,bind,created_at,status) VALUES (?,?,?,?,?,?,?,?,?,0)')
-            .bind(rand(12), code, mid, acc.id, String(b.name || ''), String(b.ecdhPub || ''), String(b.signPub || ''), String(b.bind || ''), now).run();
-        }
-        return ok({ pending: true, code: code, now: now });
-      }
-      if (!ex) {
-        const owner = await isAdmin(db, r, acc);
-        const joinEpoch = owner ? Number(r.epoch) : Number(r.epoch) + 1;
-        await db.prepare('INSERT OR IGNORE INTO members(id,room_id,name,joined_at,last_seen,is_owner,ecdh_pub,sign_pub,bind,account,max_n,join_epoch) VALUES (?,?,?,?,?,?,?,?,?,?,0,?)')
-          .bind(mid, code, String(b.name || ''), now, now, owner ? 1 : 0, String(b.ecdhPub || ''), String(b.signPub || ''), String(b.bind || ''), acc.id, joinEpoch).run();
-        await db.prepare('UPDATE rooms SET need_rotate=1 WHERE id=?').bind(code).run();
-        await db.prepare('INSERT OR IGNORE INTO room_accounts(room_id,account,joined_at) VALUES (?,?,?)').bind(code, acc.id, now).run();
-        const cc = await db.prepare('SELECT COUNT(*) AS n FROM members WHERE room_id=? AND last_seen>=?').bind(code, now - ACTIVE_MS).first();
-        if (cc.n >= 2) await db.prepare('UPDATE rooms SET had_multi=1 WHERE id=?').bind(code).run();
-      } else {
-        await db.prepare('UPDATE members SET name=?,last_seen=?,ecdh_pub=?,sign_pub=?,bind=?,account=? WHERE id=? AND room_id=?')
-          .bind(String(b.name || ''), now, String(b.ecdhPub || ''), String(b.signPub || ''), String(b.bind || ''), acc.id, mid, code).run();
-      }
-      const m = await memberOf(db, code, mid);
-      return ok({ code: code, epoch: r.epoch, joinEpoch: Number(m.join_epoch || 1), bundle: parse(r.epoch_bundle), needRotate: true,
-        owner: !!m.is_owner, admin: await isAdmin(db, r, acc), persistent: !!r.persistent, approval: !!r.approval, now: now });
-    }
-    if (action === 'requests' || action === 'approve' || action === 'deny' || action === 'toggleApproval' || action === 'kick' || action === 'destroy' || action === 'msgdel') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
-      const r = await roomOf(db, code);
-      if (!r) return fail('NO_ROOM', 404);
-      if (!await isAdmin(db, r, acc)) return fail('NO_ADMIN_ROOM', 403);
-      if (action === 'requests') {
-        const rs = await db.prepare('SELECT id,mid,name,account,ecdh_pub,sign_pub,bind,created_at FROM requests WHERE room_id=? AND status=0 ORDER BY created_at ASC').bind(code).all();
-        return ok({ requests: rs.results });
-      }
-      if (action === 'approve') {
-        const q = await db.prepare('SELECT * FROM requests WHERE id=? AND room_id=? AND status=0').bind(String(b.rid || ''), code).first();
-        if (!q) return fail('NO_REQUEST', 404);
-        await db.batch([
-          db.prepare('INSERT OR IGNORE INTO members(id,room_id,name,joined_at,last_seen,is_owner,ecdh_pub,sign_pub,bind,account,max_n,join_epoch) VALUES (?,?,?,?,?,0,?,?,?,?,0,?)')
-            .bind(q.mid, code, q.name, now, now, q.ecdh_pub, q.sign_pub, q.bind, q.account, Number(r.epoch) + 1),
-          db.prepare('INSERT OR IGNORE INTO room_accounts(room_id,account,joined_at) VALUES (?,?,?)').bind(code, q.account, now),
-          db.prepare('DELETE FROM requests WHERE id=?').bind(q.id),
-          db.prepare('UPDATE rooms SET need_rotate=1 WHERE id=?').bind(code)
-        ]);
-        const cc = await db.prepare('SELECT COUNT(*) AS n FROM members WHERE room_id=? AND last_seen>=?').bind(code, now - ACTIVE_MS).first();
-        if (cc.n >= 2) await db.prepare('UPDATE rooms SET had_multi=1 WHERE id=?').bind(code).run();
-        return ok({ ok: true, mid: q.mid });
-      }
-      if (action === 'deny') {
-        await db.prepare('DELETE FROM requests WHERE id=? AND room_id=?').bind(String(b.rid || ''), code).run();
-        return ok({ ok: true });
-      }
-      if (action === 'toggleApproval') {
-        await db.prepare('UPDATE rooms SET approval=? WHERE id=?').bind(b.on ? 1 : 0, code).run();
-        return ok({ ok: true, approval: !!b.on });
-      }
-      if (action === 'kick') {
-        const km = String(b.target || '');
-        if (km === mid) return fail('SELF_KICK');
-        await db.prepare('DELETE FROM members WHERE id=? AND room_id=?').bind(km, code).run();
-        await db.prepare('DELETE FROM reads WHERE member_id=? AND message_id IN (SELECT id FROM messages WHERE room_id=?)').bind(km, code).run();
-        const ms = await db.prepare('SELECT id,recipients,burn FROM messages WHERE room_id=? AND burn=0').bind(code).all();
-        const st = [];
-        ms.results.forEach(function (m) {
-          const rec = arr(m.recipients), p = rec.indexOf(km);
-          if (p < 0) return;
-          rec.splice(p, 1);
-          if (rec.length === 0) { st.push(db.prepare("UPDATE messages SET body='', burn=?, recipients='[]' WHERE id=?").bind(now, m.id)); st.push(db.prepare('DELETE FROM reads WHERE message_id=?').bind(m.id)); }
-          else st.push(db.prepare('UPDATE messages SET recipients=? WHERE id=?').bind(JSON.stringify(rec), m.id));
-        });
-        st.push(db.prepare('UPDATE rooms SET need_rotate=1 WHERE id=?').bind(code));
-        await db.batch(st);
-        return ok({ ok: true });
-      }
-      if (action === 'destroy') { await destroyRoom(db, code); return ok({ ok: true, destroyed: true }); }
-      if (action === 'msgdel') {
-        const id = String(b.id || '');
-        await db.batch([
-          db.prepare("UPDATE messages SET body='', burn=? WHERE id=? AND room_id=?").bind(now, id, code),
-          db.prepare('DELETE FROM reads WHERE message_id=?').bind(id)
-        ]);
-        return ok({ ok: true, id: id });
-      }
-    }
-
-    
-    if (action === 'poll') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
-      if (!codeOK(code) || !midOK(mid)) return fail('BAD_ID');
-      const mem = await authMember(db, code, mid, acc);
-      if (!mem) return fail('NO_MEMBER', 403);
-      await db.prepare('UPDATE members SET last_seen=? WHERE id=? AND room_id=?').bind(now, mid, code).run();
-      await db.prepare('UPDATE rooms SET last_seen=? WHERE id=?').bind(now, code).run();
-      await db.batch([
-        db.prepare('DELETE FROM reads WHERE message_id IN (SELECT id FROM messages WHERE room_id=? AND (expires_at<? OR (burn>0 AND burn<?)))').bind(code, now, now - 60000),
-        db.prepare('DELETE FROM messages WHERE room_id=? AND (expires_at<? OR (burn>0 AND burn<?))').bind(code, now, now - 60000)
-      ]);
-      const cc = await db.prepare('SELECT COUNT(*) AS n FROM members WHERE room_id=? AND last_seen>=?').bind(code, now - ACTIVE_MS).first();
-      if (cc.n >= 2) await db.prepare('UPDATE rooms SET had_multi=1 WHERE id=?').bind(code).run();
-      const r = await roomOf(db, code);
-      if (!r) return fail('GONE', 404);
-      if (await ephemeralCheck(db, r)) return ok({ gone: true, now: now });   
-      const mr = await db.prepare('SELECT id,name,joined_at,last_seen,is_owner,ecdh_pub,sign_pub,bind,max_n FROM members WHERE room_id=? ORDER BY joined_at ASC').bind(code).all();
-      const since = Number(b.since) || 0;
-      const ms = await db.prepare('SELECT id,sender,epoch,kind,body,created_at,recipients,burn FROM messages WHERE room_id=? AND (created_at>=? OR burn>=?) ORDER BY created_at ASC LIMIT 200')
-        .bind(code, since, since).all();
-      const out = ms.results.map(function (m) {
-        return { id: m.id, sender: m.sender, epoch: m.epoch, kind: m.kind,
-          body: (m.kind === 'image' || Number(m.burn) > 0) ? '' : m.body,
-          created_at: m.created_at, recipients: arr(m.recipients), burn: Number(m.burn) || 0 };
-      });
-      const reqs = (await isAdmin(db, r, acc))
-        ? (await db.prepare('SELECT id,mid,name,account,ecdh_pub,sign_pub,bind,created_at FROM requests WHERE room_id=? AND status=0 ORDER BY created_at ASC').bind(code).all()).results
-        : [];
-      return ok({ now: now, epoch: r.epoch, joinEpoch: Number(mem.join_epoch || 1), bundle: parse(r.epoch_bundle), needRotate: !!r.need_rotate,
-        members: mr.results, messages: out, requests: reqs,
-        admin: await isAdmin(db, r, acc), approval: !!r.approval, persistent: !!r.persistent });
-    }
-    if (action === 'send') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
-      if (!codeOK(code) || !midOK(mid)) return fail('BAD_ID');
-      const mem = await authMember(db, code, mid, acc);
-      if (!mem) return fail('NO_MEMBER', 403);
-      const r = await roomOf(db, code);
-      if (!r) return fail('GONE', 404);
-      if (Number(b.epoch) !== Number(r.epoch)) return fail('EPOCH_ROTATED', 409, { epoch: r.epoch });
-      
-      let h; try { h = JSON.parse(String(b.body || '')).h; } catch (e) { return fail('BAD_ENVELOPE'); }
-      const n = Number(h && h.n) || 0;
-      if (!h || h.v !== 4 || h.r !== code || h.s !== mid || String(h.k || 'text') !== String(b.kind || 'text') || Number(h.e) !== Number(r.epoch) || n <= Number(mem.max_n)) return fail('BAD_ENVELOPE', 409);
-      const rows = await db.prepare('SELECT id FROM members WHERE room_id=? AND last_seen>=?').bind(code, now - ACTIVE_MS).all();
-      const recips = rows.results.map(function (x) { return x.id; });
-      const id = rand(16);
-      await db.batch([
-        db.prepare('INSERT INTO messages(id,room_id,sender,epoch,kind,body,created_at,expires_at,burn,recipients,seq) VALUES (?,?,?,?,?,?,?,?,0,?,?)')
-          .bind(id, code, mid, r.epoch, String(b.kind || 'text'), String(b.body || ''), now, now + TTL_MS, JSON.stringify(recips), n),
-        db.prepare('UPDATE members SET max_n=? WHERE id=?').bind(n, mid)
-      ]);
-      return ok({ id: id, epoch: r.epoch, recipients: recips, now: now });
-    }
-    if (action === 'message') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
-      if (!codeOK(code) || !midOK(mid)) return fail('BAD_ID');
-      if (!await authMember(db, code, mid, acc)) return fail('NO_MEMBER', 403);
-      const m = await db.prepare('SELECT body,recipients,burn,kind FROM messages WHERE id=? AND room_id=?').bind(String(b.id || ''), code).first();
-      if (!m || Number(m.burn) > 0) return fail('GONE', 404);
-      if (arr(m.recipients).indexOf(mid) < 0) return fail('NOT_RECIPIENT', 403);
-      return ok({ body: m.body, kind: m.kind, now: now });
-    }
-    if (action === 'read') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
-      if (!codeOK(code) || !midOK(mid)) return fail('BAD_ID');
-      if (!await authMember(db, code, mid, acc)) return fail('NO_MEMBER', 403);
-      const ids = Array.isArray(b.ids) ? b.ids.slice(0, 100) : [];
-      const burned = [];
-      for (let i = 0; i < ids.length; i++) {
-        const id = String(ids[i]);
-        const m = await db.prepare('SELECT id,recipients,burn FROM messages WHERE id=? AND room_id=?').bind(id, code).first();
-        if (!m || Number(m.burn) > 0) continue;
-        const rec = arr(m.recipients);
-        if (rec.indexOf(mid) < 0) continue;
-        await db.prepare('INSERT OR IGNORE INTO reads(message_id,member_id) VALUES (?,?)').bind(id, mid).run();
-        const rr = await db.prepare('SELECT member_id FROM reads WHERE message_id=?').bind(id).all();
-        const set = {}; rr.results.forEach(function (x) { set[x.member_id] = 1; });
-        let all = true;
-        for (let j = 0; j < rec.length; j++) if (!set[rec[j]]) all = false;
-        if (all) {
-          
-          await db.batch([
-            db.prepare("UPDATE messages SET body='', burn=? WHERE id=?").bind(now, id),
-            db.prepare('DELETE FROM reads WHERE message_id=?').bind(id)
-          ]);
-          burned.push(id);
-        }
-      }
-      return ok({ burned: burned, now: now });
-    }
-    if (action === 'rotate') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
-      if (!codeOK(code) || !midOK(mid)) return fail('BAD_ID');
-      if (!await authMember(db, code, mid, acc)) return fail('NO_MEMBER', 403);
-      const r = await roomOf(db, code);
-      if (!r) return fail('GONE', 404);
-      const e = Number(b.epoch) || 0;
-      if (e <= Number(r.epoch)) return fail('EPOCH_ROLLBACK', 409, { epoch: r.epoch });
-      if (e !== Number(r.epoch) + 1) return fail('BAD_EPOCH', 409, { epoch: r.epoch });
-      let bundle = b.bundle;
-      if (typeof bundle === 'string') bundle = parse(bundle);
-      if (!bundle || typeof bundle !== 'object' || Number(bundle.epoch) !== e || !bundle.wraps || typeof bundle.wraps !== 'object') return fail('BAD_BUNDLE');
-      await db.prepare('UPDATE rooms SET epoch=?, epoch_bundle=?, need_rotate=0 WHERE id=?')
-        .bind(e, JSON.stringify(bundle), code).run();
-      return ok({ ok: true, epoch: e, now: now });
-    }
-    if (action === 'grant') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
-      if (!codeOK(code) || !midOK(mid)) return fail('BAD_ID');
-      if (!await authMember(db, code, mid, acc)) return fail('NO_MEMBER', 403);
-      const r = await roomOf(db, code);
-      if (!r) return fail('GONE', 404);
-      if (Number(b.epoch) !== Number(r.epoch)) return fail('EPOCH_ROTATED', 409, { epoch: r.epoch });
-      const bundle = parse(r.epoch_bundle);
-      if (!bundle.wraps) bundle.wraps = {};
-      const add = (b.wraps && typeof b.wraps === 'object' && !Array.isArray(b.wraps)) ? b.wraps : {};
-      const ms = await db.prepare('SELECT id FROM members WHERE room_id=?').bind(code).all();
-      const valid = {};
-      ms.results.forEach(function (x) { valid[x.id] = 1; });
-      Object.keys(add).forEach(function (k) { if (valid[k] && !bundle.wraps[k]) bundle.wraps[k] = add[k]; });
-      bundle.epoch = Number(r.epoch);
-      await db.prepare('UPDATE rooms SET epoch_bundle=? WHERE id=?').bind(JSON.stringify(bundle), code).run();
-      return ok({ ok: true, epoch: r.epoch, now: now });
-    }
-    if (action === 'leave') {
-      const acc = await accOf(db, b.token);
-      if (!acc) return fail('NO_AUTH', 401);
-      if (!codeOK(code) || !midOK(mid)) return fail('BAD_ID');
-      if (!await authMember(db, code, mid, acc)) return fail('NO_MEMBER', 403);
-      await db.prepare('DELETE FROM members WHERE id=? AND room_id=?').bind(mid, code).run();
-      await db.prepare('DELETE FROM reads WHERE member_id=? AND message_id IN (SELECT id FROM messages WHERE room_id=?)').bind(mid, code).run();
-      const ms = await db.prepare('SELECT id,recipients,burn FROM messages WHERE room_id=? AND burn=0').bind(code).all();
-      const st = [];
-      ms.results.forEach(function (m) {
-        const rec = arr(m.recipients), p = rec.indexOf(mid);
-        if (p < 0) return;
-        rec.splice(p, 1);
-        if (rec.length === 0) { st.push(db.prepare("UPDATE messages SET body='', burn=?, recipients='[]' WHERE id=?").bind(now, m.id)); st.push(db.prepare('DELETE FROM reads WHERE message_id=?').bind(m.id)); }
-        else st.push(db.prepare('UPDATE messages SET recipients=? WHERE id=?').bind(JSON.stringify(rec), m.id));
-      });
-      if (st.length) await db.batch(st);
-      await db.prepare('UPDATE rooms SET need_rotate=1 WHERE id=?').bind(code).run();
-      const r = await roomOf(db, code);
-      if (r) await ephemeralCheck(db, r);   
-      return ok({ ok: true, now: now });
     }
     return fail('UNKNOWN_ACTION', 404);
   } catch (e) {
