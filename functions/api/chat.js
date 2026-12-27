@@ -215,6 +215,65 @@ async function ephemeralCheck(db, r) {
   return false;
 }
 
+
+const ADMIN_TABLES = {
+  accounts:       { pk: ['id'], label: '用户账号', order: 'created_at DESC', cols: ['id','name','pwd','salt','banned','created_at'] },
+  rooms:          { pk: ['id'], label: '聊天房间', order: 'last_seen DESC', cols: ['id','created_at','last_seen','sealed','epoch','epoch_bundle','need_rotate','persistent','approval','owner_acc','had_multi'] },
+  messages:       { pk: ['id'], label: '消息密文', order: 'created_at DESC', cols: ['id','room_id','sender','epoch','kind','body','created_at','expires_at','burn','recipients','seq'] },
+  members:        { pk: ['id'], label: '房间成员', order: 'joined_at DESC', cols: ['id','room_id','name','joined_at','last_seen','is_owner','ecdh_pub','sign_pub','bind','account','max_n','join_epoch'] },
+  requests:       { pk: ['id'], label: '加入申请', order: 'created_at DESC', cols: ['id','room_id','mid','account','name','ecdh_pub','sign_pub','bind','created_at','status'] },
+  sessions:       { pk: ['token'], label: '登录会话', order: 'created_at DESC', cols: ['token','acc','created_at','expires_at'] },
+  admin_sessions: { pk: ['token'], label: '管理员会话', order: 'created_at DESC', cols: ['token','created_at','expires_at'] },
+  room_accounts:  { pk: ['room_id','account'], label: '房间归属', order: 'joined_at DESC', cols: ['room_id','account','joined_at'] },
+  reads:          { pk: ['message_id','member_id'], label: '阅读回执', order: '', cols: ['message_id','member_id'] },
+  limits:         { pk: ['k'], label: '限流锁记录', order: 'ts DESC', cols: ['k','n','ts','locked'] }
+};
+async function execRowDelete(db, table, k) {
+  const cfg = ADMIN_TABLES[table];
+  if (!cfg) return;
+  if (table === 'rooms') { if (k.id) await destroyRoom(db, String(k.id)); return; }
+  if (table === 'accounts') {
+    const id = String(k.id || ''); if (!id) return;
+    await db.batch([
+      db.prepare('DELETE FROM sessions WHERE acc=?').bind(id),
+      db.prepare('DELETE FROM room_accounts WHERE account=?').bind(id),
+      db.prepare('UPDATE rooms SET owner_acc=NULL WHERE owner_acc=?').bind(id),
+      db.prepare('DELETE FROM accounts WHERE id=?').bind(id)
+    ]);
+    return;
+  }
+  if (table === 'messages') {
+    const id = String(k.id || ''); if (!id) return;
+    await db.batch([
+      db.prepare('DELETE FROM reads WHERE message_id=?').bind(id),
+      db.prepare('DELETE FROM messages WHERE id=?').bind(id)
+    ]);
+    return;
+  }
+  const cond = cfg.pk.map(function (c) { return c + '=?'; }).join(' AND ');
+  let q = db.prepare('DELETE FROM ' + table + ' WHERE ' + cond);
+  for (let j = 0; j < cfg.pk.length; j++) { const v = k[cfg.pk[j]]; q = q.bind(v == null ? '' : (typeof v === 'number' ? v : String(v))); }
+  await q.run();
+}
+async function execClearTable(db, table) {
+  if (table === 'rooms') {
+    await db.batch([
+      db.prepare('DELETE FROM reads'), db.prepare('DELETE FROM messages'), db.prepare('DELETE FROM members'),
+      db.prepare('DELETE FROM requests'), db.prepare('DELETE FROM room_accounts'), db.prepare('DELETE FROM rooms')
+    ]);
+    return;
+  }
+  if (table === 'accounts') {
+    await db.batch([
+      db.prepare('DELETE FROM sessions'), db.prepare('DELETE FROM room_accounts'),
+      db.prepare('UPDATE rooms SET owner_acc=NULL'), db.prepare('DELETE FROM accounts')
+    ]);
+    return;
+  }
+  if (table === 'messages') { await db.batch([db.prepare('DELETE FROM reads'), db.prepare('DELETE FROM messages')]); return; }
+  await db.prepare('DELETE FROM ' + table).run();
+}
+
 export async function onRequest(context) {
   const request = context.request;
   const db = context.env.DB;   
@@ -308,6 +367,55 @@ export async function onRequest(context) {
       if (op === 'list') {
         const rs = await db.prepare('SELECT id,name,banned,created_at FROM accounts ORDER BY created_at DESC LIMIT 200').all();
         return ok({ accounts: rs.results });
+      }
+      if (op === 'db_overview') {
+        const names = Object.keys(ADMIN_TABLES), out = [], totals = {};
+        for (let i = 0; i < names.length; i++) {
+          const nm = names[i], c = await db.prepare('SELECT COUNT(*) AS n FROM ' + nm).first();
+          out.push({ name: nm, label: ADMIN_TABLES[nm].label, pk: ADMIN_TABLES[nm].pk, count: Number((c && c.n) || 0) });
+          totals[nm] = Number((c && c.n) || 0);
+        }
+        return ok({ tables: out, counts: totals, now: now });
+      }
+      if (op === 'db_rows') {
+        const tname = String(b.table || '');
+        const cfg = ADMIN_TABLES[tname];
+        if (!cfg) return fail('BAD_TABLE', 400);
+        const lim = Math.max(1, Math.min(200, Number(b.limit) || 40));
+        const off = Math.max(0, Number(b.offset) || 0);
+        const kw = String(b.kw || '').slice(0, 80).trim();
+        let where = '', binds = [];
+        if (kw) {
+          where = ' WHERE ' + cfg.cols.map(function (c) { return 'CAST(' + c + ' AS TEXT) LIKE ?'; }).join(' OR ');
+          binds = cfg.cols.map(function () { return '%' + kw + '%'; });
+        }
+        // 安全分页查询（预编译语句 bind）
+        let rq = db.prepare('SELECT ' + cfg.cols.join(',') + ' FROM ' + tname + where + (cfg.order ? ' ORDER BY ' + cfg.order : '') + ' LIMIT ? OFFSET ?');
+        for (let i = 0; i < binds.length; i++) rq = rq.bind(binds[i]);
+        rq = rq.bind(lim).bind(off);
+        const rr = await rq.all();
+        let cq = db.prepare('SELECT COUNT(*) AS n FROM ' + tname + where);
+        for (let i = 0; i < binds.length; i++) cq = cq.bind(binds[i]);
+        const cr = await cq.first();
+        return ok({ name: tname, label: cfg.label, pk: cfg.pk, cols: cfg.cols, rows: rr.results || [], total: Number((cr && cr.n) || 0), limit: lim, offset: off, now: now });
+      }
+      if (op === 'db_delete') {
+        const tname = String(b.table || '');
+        if (!ADMIN_TABLES[tname]) return fail('BAD_TABLE', 400);
+        const keys = Array.isArray(b.keys) ? b.keys.slice(0, 100) : [];
+        for (let i = 0; i < keys.length; i++) await execRowDelete(db, tname, keys[i] || {});
+        return ok({ ok: true, deleted: keys.length });
+      }
+      if (op === 'db_clear') {
+        const tname = String(b.table || '');
+        if (tname === 'all') {
+          const allNames = Object.keys(ADMIN_TABLES);
+          for (let i = 0; i < allNames.length; i++) await execClearTable(db, allNames[i]);
+          return ok({ ok: true });
+        }
+        if (!ADMIN_TABLES[tname]) return fail('BAD_TABLE', 400);
+        await execClearTable(db, tname);
+        return ok({ ok: true });
       }
       const acc = String(b.acc || '');
       if (op === 'ban' || op === 'unban') {
