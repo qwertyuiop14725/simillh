@@ -1,6 +1,14 @@
 // Signal-style 1:1 E2EE messenger — Cloudflare Pages Functions + D1
 // 服务端只负责：身份索引、好友关系、预密钥分发、密文中转与阅后焚毁。
 // 所有消息内容、图片、身份私钥均只存在于客户端，服务端无法解密。
+//
+// 当前 D1 绑定（在 Pages 项目 Settings → Bindings → D1 database bindings 配置）：
+//   binding        = "DB"                                    ← 与 context.env.DB 对应，勿改名
+//   database_name  = "simi"
+//   database_id    = "2a8b43c8-5a7d-4bdf-8d8f-cdab795a08a8"
+// 生产与预览环境都要绑到同一个库，改完需重新部署。
+// 本项目仅两个文件：index.html 与 functions/api/chat.js；新库为空时 init() 会自动建表，
+// health 返回 "schema":"READY" 即可确认换库成功。
 
 const HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
@@ -70,39 +78,46 @@ function md5(input) {
   return s;
 }
 
-const DDL = `
-CREATE TABLE IF NOT EXISTS users(
+/* 每张表一条独立语句：运行时按 sqlite_master 探测后只补缺失的表，
+   索引单独执行且失败不阻断（D1 对索引的限制比建表多）。 */
+const TABLE_DDL = {
+  users: `CREATE TABLE IF NOT EXISTS users(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, auth_hash TEXT NOT NULL, auth_salt TEXT NOT NULL,
   backup TEXT NOT NULL DEFAULT '', identity_pub TEXT NOT NULL, identity_dh TEXT NOT NULL,
   spk_pub TEXT NOT NULL, spk_sig TEXT NOT NULL, spk_id INTEGER NOT NULL DEFAULT 1,
   opks TEXT NOT NULL DEFAULT '[]', created_at INTEGER, last_seen INTEGER, banned INTEGER DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, uid TEXT NOT NULL, created_at INTEGER, expires_at INTEGER);
-CREATE TABLE IF NOT EXISTS admin_sessions(token TEXT PRIMARY KEY, created_at INTEGER, expires_at INTEGER);
-CREATE TABLE IF NOT EXISTS contacts(
+);`,
+  sessions: `CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, uid TEXT NOT NULL, created_at INTEGER, expires_at INTEGER);`,
+  admin_sessions: `CREATE TABLE IF NOT EXISTS admin_sessions(token TEXT PRIMARY KEY, created_at INTEGER, expires_at INTEGER);`,
+  contacts: `CREATE TABLE IF NOT EXISTS contacts(
   a TEXT NOT NULL, b TEXT NOT NULL, state INTEGER NOT NULL DEFAULT 0,
   from_id TEXT NOT NULL, created_at INTEGER, updated_at INTEGER, PRIMARY KEY(a,b)
-);
-CREATE TABLE IF NOT EXISTS conversations(
+);`,
+  conversations: `CREATE TABLE IF NOT EXISTS conversations(
   pair TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, timer INTEGER NOT NULL DEFAULT 0,
   timer_by TEXT DEFAULT '', updated_at INTEGER, last_msg_at INTEGER DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS messages(
+);`,
+  messages: `CREATE TABLE IF NOT EXISTS messages(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, pair TEXT NOT NULL,
   sender TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text', body TEXT NOT NULL,
   created_at INTEGER, expires_at INTEGER, burn_at INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS deletions(
+);`,
+  deletions: `CREATE TABLE IF NOT EXISTS deletions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, pair TEXT NOT NULL, msg_id TEXT NOT NULL,
   by TEXT NOT NULL, created_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS limits(k TEXT PRIMARY KEY, n INTEGER, ts INTEGER, locked INTEGER DEFAULT 0);
-CREATE INDEX IF NOT EXISTS idx_msg_pair ON messages(pair, seq);
-CREATE INDEX IF NOT EXISTS idx_del_pair ON deletions(pair, id);
-CREATE INDEX IF NOT EXISTS idx_sess_uid ON sessions(uid);
-CREATE INDEX IF NOT EXISTS idx_contacts_a ON contacts(a);
-CREATE INDEX IF NOT EXISTS idx_contacts_b ON contacts(b);
-`;
+);`,
+  limits: `CREATE TABLE IF NOT EXISTS limits(k TEXT PRIMARY KEY, n INTEGER, ts INTEGER, locked INTEGER DEFAULT 0);`
+};
+const INDEX_DDL = [
+  'CREATE INDEX IF NOT EXISTS idx_msg_pair ON messages(pair, seq);',
+  'CREATE INDEX IF NOT EXISTS idx_del_pair ON deletions(pair, id);',
+  'CREATE INDEX IF NOT EXISTS idx_sess_uid ON sessions(uid);',
+  'CREATE INDEX IF NOT EXISTS idx_contacts_a ON contacts(a);',
+  'CREATE INDEX IF NOT EXISTS idx_contacts_b ON contacts(b);'
+];
+const REQUIRED_TABLES = Object.keys(TABLE_DDL);
+const DDL = Object.keys(TABLE_DDL).map(function (k) { return TABLE_DDL[k]; }).concat(INDEX_DDL).join('\n');
+
 
 /* D1 的 bind() 是"一次调用给出全部参数并返回新 statement"，
    反复 bind 只会保留最后一次的值，因此统一走下面这个一次绑定的辅助函数。 */
@@ -118,18 +133,42 @@ async function allBind(db, sql, params) {
   if (p.length) q = q.bind.apply(q, p);
   return q.all();
 }
-let ready = false, initPending = null;
+let schemaChecked = false, schemaCheckedAt = 0, initPending = null, schemaInfo = null;
+const SCHEMA_TTL = 60000;   // isolate 内每分钟重新探测一次，数据库被外部重建也能自愈
+async function tableSet(db) {
+  const r = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").all();
+  const set = {};
+  ((r && r.results) || []).forEach(function (x) { set[String(x.name)] = 1; });
+  return set;
+}
 async function init(db) {
-  if (ready) return;
-  if (initPending) return initPending;   // 同 isolate 内并发请求共用一次建表
+  // 不再用模块级 ready 布尔值缓存：isolate 复用期间数据库可能被清空 / 换绑定 / 回滚迁移，
+  // 此时 ready 仍为 true 却一个表都没有。改为"探测 sqlite_master → 只补缺表"，
+  // 每个 isolate 只做一次，用 initPending 合并并发首请求。
+  if (schemaChecked && Date.now() - schemaCheckedAt < SCHEMA_TTL) return;
+  if (initPending) return initPending;
   initPending = (async function () {
-    // 逐条执行：某一句 DDL 失败时不再让整个站点所有接口都返回 INTERNAL
-    const parts = DDL.split(';').map(function (s) { return s.trim(); }).filter(function (s) { return s.length; });
-    for (let i = 0; i < parts.length; i++) {
-      try { await db.exec(parts[i] + ';'); }
-      catch (e) { throw new Error('DDL_' + i + ':' + String(e && (e.message || e)).slice(0, 160)); }
+    let have = {};
+    try { have = await tableSet(db); }
+    catch (e) { have = {}; }   // sqlite_master 不可查时退化为全量幂等建表
+    for (let i = 0; i < REQUIRED_TABLES.length; i++) {
+      const nm = REQUIRED_TABLES[i];
+      if (have[nm]) continue;
+      try { await db.exec(TABLE_DDL[nm]); }
+      catch (e) { throw new Error('DDL_' + nm + ':' + String(e && (e.message || e)).slice(0, 160)); }
     }
-    ready = true;
+    // 索引失败不阻断服务（只是查询慢一点），逐个隔离
+    for (let j = 0; j < INDEX_DDL.length; j++) {
+      try { await db.exec(INDEX_DDL[j]); } catch (e) { }
+    }
+    let final = {};
+    try { final = await tableSet(db); } catch (e) { }
+    schemaInfo = {
+      tables: REQUIRED_TABLES.filter(function (n) { return final[n]; }),
+      missing: REQUIRED_TABLES.filter(function (n) { return !final[n]; })
+    };
+    if (schemaInfo.missing.length) throw new Error('DDL_MISSING:' + schemaInfo.missing.join(','));
+    schemaChecked = true; schemaCheckedAt = Date.now();
   })();
   try { await initPending; } finally { initPending = null; }
 }
@@ -262,7 +301,10 @@ function safeIdent(s) { return /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(String(s)); 
 async function userTableNames(db) {
   try {
     const r = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").all();
-    return (r.results || []).map(function (x) { return String(x.name); }).filter(safeIdent);
+    // d1_migrations 是 Wrangler 的迁移记账表，不能出现在"清空整个数据库"的名单里，
+    // 否则清库后迁移记录丢失，下次部署会重复应用旧迁移
+    return (r.results || []).map(function (x) { return String(x.name); })
+      .filter(safeIdent).filter(function (n) { return n !== 'd1_migrations'; });
   } catch (e) { return Object.keys(ADMIN_TABLES); }
 }
 async function softRun(db, sql, params) {
@@ -357,7 +399,16 @@ export async function onRequest(context) {
     const action = String(b.action || 'health');
     const now = Date.now();
     const cip = String((request.headers && request.headers.get && request.headers.get('CF-Connecting-IP')) || 'unknown');
-    if (action === 'health') return ok({ ok: true, ts: now, ver: 'signal-1:1-v1' });
+    if (action === 'health') {
+      // 直接给出表清单，部署后访问 /api/chat 即可确认建表是否成功，不必猜
+      let have = {};
+      try { have = await tableSet(db); } catch (e) { }
+      const tables = REQUIRED_TABLES.filter(function (n) { return have[n]; });
+      const missing = REQUIRED_TABLES.filter(function (n) { return !have[n]; });
+      return ok({ ok: true, ts: now, ver: 'signal-1:1-v1', db: 'DB',
+        db_name: String((context.env && (context.env.DB_NAME || context.env.DATABASE_NAME)) || 'simi'),
+        schema: missing.length ? 'INCOMPLETE' : 'READY', tables: tables, missing: missing });
+    }
 
     // ---- 身份注册 / 登录（6 位自定义 ID + 本地 PBKDF2 恢复口令） ----
     if (action === 'salt') {
@@ -751,6 +802,7 @@ export async function onRequest(context) {
               const allNames = rawNames.filter(function (nm) { return nm !== 'admin_sessions'; });
               for (let i = 0; i < allNames.length; i++) { try { await execClearTable(db, allNames[i]); } catch (eC) { } }
               for (let i = 0; i < allNames.length; i++) await softRun(db, 'DELETE FROM ' + qi(allNames[i]));
+              schemaChecked = false;   // 下个请求重新探测一次，防止清库期间有表被外部 DROP
               return ok({ ok: true });
             }
             if (!safeIdent(tname)) return fail('BAD_TABLE', 400);
@@ -778,6 +830,11 @@ export async function onRequest(context) {
     const msg = String(e && (e.message || e)).slice(0, 200);
     try { console.error('chat.js error:', msg); } catch (e2) { }
     if (msg.indexOf('DDL_') === 0) return fail('DB_INIT_FAIL', 500, { stage: msg.split(':')[0] });
+    // 数据库在 isolate 存活期间被清空 / DROP 表时，重置探测缓存并让客户端重试一次
+    if (/no such table|has no column|no such index/i.test(msg)) {
+      schemaChecked = false; schemaCheckedAt = 0;
+      return fail('DB_SCHEMA_RETRY', 503);
+    }
     return fail('DB_FAIL', 500);
   }
 }
