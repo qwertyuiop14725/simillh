@@ -104,11 +104,34 @@ CREATE INDEX IF NOT EXISTS idx_contacts_a ON contacts(a);
 CREATE INDEX IF NOT EXISTS idx_contacts_b ON contacts(b);
 `;
 
-let ready = false;
+/* D1 的 bind() 是"一次调用给出全部参数并返回新 statement"，
+   反复 bind 只会保留最后一次的值，因此统一走下面这个一次绑定的辅助函数。 */
+async function runBind(db, sql, params) {
+  const p = params || [];
+  let q = db.prepare(sql);
+  if (p.length) q = q.bind.apply(q, p);
+  return q.run();
+}
+async function allBind(db, sql, params) {
+  const p = params || [];
+  let q = db.prepare(sql);
+  if (p.length) q = q.bind.apply(q, p);
+  return q.all();
+}
+let ready = false, initPending = null;
 async function init(db) {
   if (ready) return;
-  await db.exec(DDL);
-  ready = true;
+  if (initPending) return initPending;   // 同 isolate 内并发请求共用一次建表
+  initPending = (async function () {
+    // 逐条执行：某一句 DDL 失败时不再让整个站点所有接口都返回 INTERNAL
+    const parts = DDL.split(';').map(function (s) { return s.trim(); }).filter(function (s) { return s.length; });
+    for (let i = 0; i < parts.length; i++) {
+      try { await db.exec(parts[i] + ';'); }
+      catch (e) { throw new Error('DDL_' + i + ':' + String(e && (e.message || e)).slice(0, 160)); }
+    }
+    ready = true;
+  })();
+  try { await initPending; } finally { initPending = null; }
 }
 function ok(o, st) { return new Response(JSON.stringify(o), { status: st || 200, headers: HEADERS }); }
 function fail(code, st, extra) {
@@ -215,10 +238,13 @@ async function ensureConv(db, a, b, now) {
 }
 
 async function cleanup(db, now) {
-  await db.prepare('DELETE FROM messages WHERE expires_at<? OR (burn_at>0 AND burn_at<=?)').bind(now, now).run();
-  await db.prepare('DELETE FROM deletions WHERE created_at<?').bind(now - DEL_TTL_MS).run();
-  await db.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now).run();
-  await db.prepare('DELETE FROM admin_sessions WHERE expires_at<?').bind(now).run();
+  // 一次调用完成 4 条清理，避免每次 poll 平白消耗 4 个 D1 子请求
+  await db.batch([
+    db.prepare('DELETE FROM messages WHERE expires_at<? OR (burn_at>0 AND burn_at<=?)').bind(now, now),
+    db.prepare('DELETE FROM deletions WHERE created_at<?').bind(now - DEL_TTL_MS),
+    db.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now),
+    db.prepare('DELETE FROM admin_sessions WHERE expires_at<?').bind(now)
+  ]);
 }
 
 const ADMIN_TABLES = {
@@ -240,46 +266,61 @@ async function userTableNames(db) {
   } catch (e) { return Object.keys(ADMIN_TABLES); }
 }
 async function softRun(db, sql, params) {
-  try {
-    let q = db.prepare(sql);
-    if (params) for (let i = 0; i < params.length; i++) q = q.bind(params[i]);
-    await q.run();
-  } catch (e) { }
+  try { await runBind(db, sql, params); } catch (e) { }
+}
+/* 把删除语句收集起来交给调用方一次 batch()，避免 N 条记录 = N 次 D1 子请求 */
+async function collectRowDelete(db, table, k, out) {
+  k = k || {};
+  if (!safeIdent(table)) return false;
+  if (table === 'users' || table === 'messages') {
+    // 级联删除需要先查关联数据，保留原有逐条路径，由调用方限制批量上限
+    await execRowDelete(db, table, k);
+    return true;
+  }
+  if (k.__rid != null && isFinite(Number(k.__rid))) {
+    out.push(db.prepare('DELETE FROM ' + qi(table) + ' WHERE rowid=?').bind(Math.floor(Number(k.__rid))));
+    return true;
+  }
+  const cfg = ADMIN_TABLES[table];
+  const pk = cfg ? cfg.pk.filter(function (c) { return k[c] !== undefined; }) : Object.keys(k).filter(function (c) { return c !== '__rid'; });
+  if (!pk.length) return false;
+  const cond = pk.map(function (c) { return qi(c) + '=?'; }).join(' AND ');
+  const vals = pk.map(function (c) { const v = k[c]; return v == null ? '' : (typeof v === 'number' ? v : String(v)); });
+  let q = db.prepare('DELETE FROM ' + qi(table) + ' WHERE ' + cond);
+  if (vals.length) q = q.bind.apply(q, vals);
+  out.push(q);
+  return true;
 }
 async function execRowDelete(db, table, k) {
   k = k || {};
   if (!safeIdent(table)) return;
-  if (table !== 'users' && table !== 'messages' && k.__rid != null && isFinite(Number(k.__rid))) {
-    await db.prepare('DELETE FROM ' + qi(table) + ' WHERE rowid=?').bind(Math.floor(Number(k.__rid))).run();
-    return;
-  }
   if (table === 'users') {
     const id = String(k.id || ''); if (!id) return;
     const cs = await db.prepare("SELECT a,b FROM contacts WHERE a=? OR b=?").bind(id, id).all();
-    for (let i = 0; i < cs.results.length; i++) {
-      const p = pairOf(cs.results[i].a, cs.results[i].b);
-      await softRun(db, 'DELETE FROM messages WHERE pair=?', [p]);
-      await softRun(db, 'DELETE FROM deletions WHERE pair=?', [p]);
-      await softRun(db, 'DELETE FROM conversations WHERE pair=?', [p]);
+    const crows = (cs && cs.results) || [];
+    const stmts = [];
+    for (let i = 0; i < crows.length; i++) {
+      const p = pairOf(crows[i].a, crows[i].b);
+      stmts.push(db.prepare('DELETE FROM messages WHERE pair=?').bind(p));
+      stmts.push(db.prepare('DELETE FROM deletions WHERE pair=?').bind(p));
+      stmts.push(db.prepare('DELETE FROM conversations WHERE pair=?').bind(p));
     }
-    await softRun(db, 'DELETE FROM contacts WHERE a=? OR b=?', [id, id]);
-    await softRun(db, 'DELETE FROM sessions WHERE uid=?', [id]);
+    stmts.push(db.prepare('DELETE FROM contacts WHERE a=? OR b=?').bind(id, id));
+    stmts.push(db.prepare('DELETE FROM sessions WHERE uid=?').bind(id));
+    if (stmts.length) await db.batch(stmts);
     await db.prepare('DELETE FROM users WHERE id=?').bind(id).run();
     return;
   }
   if (table === 'messages') {
-    const seq = Number(k.seq);
-    if (!isFinite(seq)) return;
-    await db.prepare('DELETE FROM messages WHERE seq=?').bind(Math.floor(seq)).run();
+    if (k.seq != null && isFinite(Number(k.seq)))
+      await db.prepare('DELETE FROM messages WHERE seq=?').bind(Math.floor(Number(k.seq))).run();
+    else if (k.__rid != null && isFinite(Number(k.__rid)))
+      await db.prepare('DELETE FROM messages WHERE rowid=?').bind(Math.floor(Number(k.__rid))).run();
     return;
   }
-  const cfg = ADMIN_TABLES[table];
-  const pk = cfg ? cfg.pk.filter(function (c) { return k[c] !== undefined; }) : Object.keys(k).filter(function (c) { return c !== '__rid'; });
-  if (!pk.length) return;
-  const cond = pk.map(function (c) { return qi(c) + '=?'; }).join(' AND ');
-  let q = db.prepare('DELETE FROM ' + qi(table) + ' WHERE ' + cond);
-  for (let j = 0; j < pk.length; j++) { const v = k[pk[j]]; q = q.bind(v == null ? '' : (typeof v === 'number' ? v : String(v))); }
-  await q.run();
+  const out = [];
+  await collectRowDelete(db, table, k, out);
+  if (out.length) await db.batch(out);
 }
 async function execClearTable(db, table) {
   if (!safeIdent(table)) return;
@@ -398,6 +439,7 @@ export async function onRequest(context) {
       if (!uidOK(uid)) return fail('BAD_ID');
       const t = await db.prepare('SELECT id,name,identity_pub,identity_dh,spk_pub,spk_sig,spk_id,opks,banned FROM users WHERE id=?').bind(uid).first();
       if (!t || t.banned) return fail('NO_USER', 404);
+      const original = String(t.opks || '[]');
       const list = arr(t.opks);
       let opk = null;
       if (list.length) {
@@ -407,9 +449,18 @@ export async function onRequest(context) {
         do { r = crypto.getRandomValues(new Uint32Array(1))[0]; } while (r >= lim);
         opk = list.splice(r % n, 1)[0];
       }
-      await db.prepare('UPDATE users SET opks=? WHERE id=?').bind(JSON.stringify(list), uid).run();
+      // 条件更新：两个并发 prekey 请求读到同一份 opks 时，后写者 changes=0，
+      // 避免同一个一次性预密钥被分发给两个会话
+      const upd = await runBind(db, 'UPDATE users SET opks=? WHERE id=? AND opks=?',
+        [JSON.stringify(list), uid, original]);
+      const changed = !upd || !upd.meta || upd.meta.changes !== 0;
+      if (!changed && list.length) {
+        // 竞争失败：不返回未真正占有的 OPK，让发起方走无 OPK 的 X3DH 或稍后重试
+        opk = null;
+      }
       return ok({ id: t.id, name: t.name, identity_pub: t.identity_pub, identity_dh: t.identity_dh,
-        spk_pub: t.spk_pub, spk_sig: t.spk_sig, spk_id: t.spk_id, opk: opk, low: list.length < 5 });
+        spk_pub: t.spk_pub, spk_sig: t.spk_sig, spk_id: t.spk_id, opk: opk, low: list.length < 5,
+        opk_contended: !changed && opk === null ? 1 : 0 });
     }
     if (action === 'upload_prekeys') {
       const u = await userOf(db, b.token);
@@ -419,19 +470,23 @@ export async function onRequest(context) {
       const cur = arr(u.opks), seen = {};
       cur.forEach(function (x) { seen[Number(x.id)] = 1; });
       for (let i = 0; i < incoming.length; i++) {
-        const o = incoming[i];
-        if (o && Number.isInteger(Number(o.id)) && String(o.pub || '').startsWith('{') && !seen[Number(o.id)]) {
-          cur.push({ id: Number(o.id), pub: String(o.pub) }); seen[Number(o.id)] = 1;
+        const o = incoming[i], pub = o ? String(o.pub || '') : '';
+        // 与 register 同口径：限长防存储滥用，id 必须为正整数
+        if (o && Number.isInteger(Number(o.id)) && Number(o.id) > 0 && Number(o.id) <= 0x7fffffff &&
+            pub.length <= 600 && pub.startsWith('{') && pub.indexOf('"kty"') >= 0 && !seen[Number(o.id)]) {
+          cur.push({ id: Number(o.id), pub: pub }); seen[Number(o.id)] = 1;
         }
       }
-      await db.prepare('UPDATE users SET opks=? WHERE id=?').bind(JSON.stringify(cur.slice(-60)), u.id).run();
-      return ok({ ok: true, count: cur.length });
+      const kept = cur.slice(-60);
+      await db.prepare('UPDATE users SET opks=? WHERE id=?').bind(JSON.stringify(kept), u.id).run();
+      return ok({ ok: true, count: kept.length });
     }
     if (action === 'rotate_spk') {
       const u = await userOf(db, b.token);
       if (!u) return fail('NO_AUTH', 401);
       const spkPub = String(b.spk_pub || ''), spkSig = String(b.spk_sig || ''), spkId = Number(b.spk_id) || 0;
-      if (!spkPub || !spkSig || spkId <= Number(u.spk_id)) return fail('BAD_INPUT');
+      if (!spkPub || !spkSig || !Number.isInteger(spkId) || spkId <= Number(u.spk_id) || spkId > 0x7fffffff ||
+          spkPub.length > 600 || spkSig.length > 300 || spkPub.indexOf('"kty"') < 0) return fail('BAD_INPUT');
       await db.prepare('UPDATE users SET spk_pub=?,spk_sig=?,spk_id=? WHERE id=?').bind(spkPub, spkSig, spkId, u.id).run();
       return ok({ ok: true, spk_id: spkId });
     }
@@ -511,8 +566,7 @@ export async function onRequest(context) {
       if (!u) return fail('NO_AUTH', 401);
       const fid = String(b.uid || ''), body = String(b.body || '');
       // 服务端只看到不透明密文封套：kind / ttl 属于密文头，已由客户端 AES-GCM AAD 认证，不再作为明文元数据接收
-      const ttl = b.ttl === undefined ? 0 : Number(b.ttl);
-      if (!uidOK(fid) || !body || body.length > MAX_BODY || !timerOK(ttl)) return fail('BAD_INPUT');
+      if (!uidOK(fid) || !body || body.length > MAX_BODY) return fail('BAD_INPUT');
       const c = await contactOf(db, u.id, fid);
       if (!c || c.state !== 1) return fail('NO_FRIEND', 403);
       const pair = pairOf(u.id, fid), id = rand(16);
@@ -555,15 +609,17 @@ export async function onRequest(context) {
     if (action === 'read') {
       const u = await userOf(db, b.token);
       if (!u) return fail('NO_AUTH', 401);
-      const ids = Array.isArray(b.ids) ? b.ids.slice(0, 80) : [];
+      // ids 上限 60：加上 5 个固定参数仍低于 D1 单次绑定 100 个的上限
+      const ids = (Array.isArray(b.ids) ? b.ids.slice(0, 60) : [])
+        .map(function (x) { return String(x); })
+        .filter(function (x) { return /^[A-Fa-f0-9]{32}$/.test(x); });
       const ttl = Number(b.ttl) || 0;
-      if (!timerOK(ttl)) return fail('BAD_INPUT');
+      if (!timerOK(ttl) || !ids.length) return fail('BAD_INPUT');
       const burnAt = ttl > 0 ? now + ttl : 0;
-      for (let i = 0; i < ids.length; i++) {
-        const id = String(ids[i]);
-        await db.prepare('UPDATE messages SET read_at=?,burn_at=? WHERE id=? AND sender<>? AND (pair LIKE ? OR pair LIKE ?) AND read_at=0 AND burn_at=0')
-          .bind(now, burnAt, id, u.id, u.id + ':%', '%:' + u.id).run();
-      }
+      // 单条 IN 查询：原来逐条 await run()，80 条会打满 D1 免费版每次调用 50 个子请求的限额
+      const holes = ids.map(function () { return '?'; }).join(',');
+      await runBind(db, 'UPDATE messages SET read_at=?,burn_at=? WHERE sender<>? AND (pair LIKE ? OR pair LIKE ?) AND read_at=0 AND burn_at=0 AND id IN (' + holes + ')',
+        [now, burnAt, u.id, u.id + ':%', '%:' + u.id].concat(ids));
       return ok({ ok: true, now: now, burn_at: burnAt });
     }
     if (action === 'delete') {
@@ -585,17 +641,22 @@ export async function onRequest(context) {
       const op = String(b.op || '');
       if (op === 'verify') {
         const lk = 'adminkey:' + cip;
-        if (await isLocked(db, lk, ADMIN_LOCK_MS)) return fail('RATE_LIMIT', 429);
         const key = String(b.key || '');
         const ahash = adminHash(context.env);
-        if (md5(key) !== ahash && key !== ahash) {
-          await lockHit(db, lk, MAX_ADMIN_FAIL, ADMIN_LOCK_MS);
-          return fail('BAD_KEY', 401);
+        // 兼容三种输入：明文口令、口令的 MD5 hex、以及 hex 本身
+        const okKey = eq(key, ahash) || eq(md5(key), ahash);
+        // 正确口令优先：即使此前误触限流也能立刻进入并解除锁定，避免"输入正确密码却进不去"
+        if (okKey) {
+          await clearLimit(db, lk);
+          const atoken = rand(32), th = await sha256hex(atoken);
+          await db.prepare('INSERT INTO admin_sessions(token,created_at,expires_at) VALUES (?,?,?)').bind(th, now, now + ADMIN_SESSION_MS).run();
+          return ok({ atoken: atoken });
         }
-        await clearLimit(db, lk);
-        const atoken = rand(32), th = await sha256hex(atoken);
-        await db.prepare('INSERT INTO admin_sessions(token,created_at,expires_at) VALUES (?,?,?)').bind(th, now, now + ADMIN_SESSION_MS).run();
-        return ok({ atoken: atoken });
+        const lr = await db.prepare('SELECT ts,locked FROM limits WHERE k=?').bind(lk).first();
+        const left = (lr && lr.locked) ? Math.max(0, Math.ceil((ADMIN_LOCK_MS - (Date.now() - lr.ts)) / 1000)) : 0;
+        if (left > 0) return fail('RATE_LIMIT', 429, { retry_after: left });
+        await lockHit(db, lk, MAX_ADMIN_FAIL, ADMIN_LOCK_MS);
+        return fail('BAD_KEY', 401);
       }
       if (!await adminOf(db, b.atoken)) return fail('NO_ADMIN', 401);
       if (op === 'list') {
@@ -644,25 +705,23 @@ export async function onRequest(context) {
             const kw = String(b.kw || '').slice(0, 80).trim();
             let where = '', binds = [];
             if (kw) {
-              where = ' WHERE ' + cols.map(function (c) { return 'CAST(' + qi(c) + ' AS TEXT) LIKE ?'; }).join(' OR ');
-              for (let i = 0; i < cols.length; i++) binds.push('%' + kw + '%');
+              // ESCAPE 转义 % _ \，否则用户输入通配符时搜索结果与预期不符
+              const esc = kw.replace(/[\\%_]/g, function (c) { return '\\' + c; });
+              where = ' WHERE ' + cols.map(function (c) { return 'CAST(' + qi(c) + ' AS TEXT) LIKE ? ESCAPE \'\\\''; }).join(' OR ');
+              for (let i = 0; i < cols.length; i++) binds.push('%' + esc + '%');
             }
             const tail = where + orderSql + ' LIMIT ' + lim + ' OFFSET ' + off;
             const selCols = cols.map(function (c) { return qi(c); }).join(',');
             let rr = null, hasRid = true;
             try {
-              let q1 = db.prepare('SELECT _rowid_ AS __rid,' + selCols + ' FROM ' + qi(tname) + tail);
-              for (let i = 0; i < binds.length; i++) q1 = q1.bind(binds[i]);
-              rr = await q1.all();
+              rr = await allBind(db, 'SELECT _rowid_ AS __rid,' + selCols + ' FROM ' + qi(tname) + tail, binds);
             } catch (eRid) {
               hasRid = false;
-              let q2 = db.prepare('SELECT ' + selCols + ' FROM ' + qi(tname) + tail);
-              for (let i = 0; i < binds.length; i++) q2 = q2.bind(binds[i]);
-              rr = await q2.all();
+              rr = await allBind(db, 'SELECT ' + selCols + ' FROM ' + qi(tname) + tail, binds);
             }
             if (!pk.length && hasRid) pk = ['__rid'];
             let cq = db.prepare('SELECT COUNT(*) AS n FROM ' + qi(tname) + where);
-            for (let i = 0; i < binds.length; i++) cq = cq.bind(binds[i]);
+            if (binds.length) cq = cq.bind.apply(cq, binds);
             const cr = await cq.first();
             return ok({ name: tname, label: cfg ? cfg.label : tname, pk: pk, cols: cols, rows: rr.results || [],
               total: Number((cr && cr.n) || 0), limit: lim, offset: off, now: now });
@@ -670,14 +729,20 @@ export async function onRequest(context) {
           if (op === 'db_delete') {
             const tname = String(b.table || '');
             if (!safeIdent(tname)) return fail('BAD_TABLE', 400);
-            const keys = Array.isArray(b.keys) ? b.keys.slice(0, 200) : [];
+            const keys = Array.isArray(b.keys) ? b.keys.slice(0, 50) : [];
             let done = 0, lastErr = '';
+            const stmts = [];
             for (let i = 0; i < keys.length; i++) {
-              try { await execRowDelete(db, tname, keys[i] || {}); done++; }
+              try { if (await collectRowDelete(db, tname, keys[i] || {}, stmts)) done++; }
               catch (eD) { lastErr = String(eD && (eD.message || eD)).slice(0, 160); }
             }
+            // 分批一次提交，避免逐条 run() 打满 D1 子请求限额
+            for (let off = 0; off < stmts.length; off += 100) {
+              try { await db.batch(stmts.slice(off, off + 100)); }
+              catch (eB) { lastErr = String(eB && (eB.message || eB)).slice(0, 160); }
+            }
             if (keys.length && !done) return fail('DB_DELETE_FAIL', 500, { detail: lastErr || 'DELETE_FAILED' });
-            return ok({ ok: true, deleted: done });
+            return ok({ ok: true, deleted: done, detail: lastErr || undefined });
           }
           if (op === 'db_clear') {
             const tname = String(b.table || '');
@@ -710,6 +775,9 @@ export async function onRequest(context) {
     }
     return fail('UNKNOWN_ACTION', 404);
   } catch (e) {
-    return fail('INTERNAL', 500);
+    const msg = String(e && (e.message || e)).slice(0, 200);
+    try { console.error('chat.js error:', msg); } catch (e2) { }
+    if (msg.indexOf('DDL_') === 0) return fail('DB_INIT_FAIL', 500, { stage: msg.split(':')[0] });
+    return fail('DB_FAIL', 500);
   }
 }
