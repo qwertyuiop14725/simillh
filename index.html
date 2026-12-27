@@ -73,7 +73,6 @@ input,select,textarea{
   width:100%;padding:11px 14px;font:inherit;color:#F1F2F6;
   border:1px solid rgba(255,255,255,.08);border-radius:14px;
   background:rgba(255,255,255,.045);
-  -webkit-box-sizing:border-box;box-sizing:border-box;
 }
 input:focus,select:focus,textarea:focus{
   outline:none;border-color:rgba(37,224,160,.55);
@@ -102,12 +101,6 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;
 .glass-btn--block{display:block;width:100%}
 .glass-btn[disabled]{opacity:.5;pointer-events:none}
 
-.glass-chip{
-  display:inline-block;padding:4px 9px;border-radius:999px;
-  border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.04);
-  font-size:11.5px;color:#A6AAB6;
-}
-
 .switch{
   width:44px;height:26px;flex:none;border-radius:999px;position:relative;
   border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.06);
@@ -133,8 +126,8 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;
 }
 .seg button.is-on{background:rgba(37,224,160,.15);color:#25E0A0}
 
-.glass-list > * + *{margin-top:8px}
 .glass-list{margin-top:14px}
+.glass-list > * + *{margin-top:8px}
 .glass-item{
   display:flex;align-items:center;padding:12px 13px;
   border:1px solid rgba(255,255,255,.08);border-radius:14px;
@@ -154,7 +147,6 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;
 }
 
 /* ── 会话 ─────────────────────────────────────────────── */
-.chat{display:block}
 .chat__head{display:flex;align-items:flex-start}
 .chat__head__b{flex:1;min-width:0}
 .chat__name{font-size:15px;font-weight:700}
@@ -185,8 +177,6 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;
 .glass-msg:last-child{margin-bottom:0}
 .glass-msg--me{margin-left:auto;background:rgba(37,224,160,.12);
   border-color:rgba(37,224,160,.28)}
-.glass-msg--sys{margin:0 auto;max-width:100%;background:none;border:0;
-  font-size:11.5px;color:#676C7A;text-align:center}
 .glass-msg .who{display:block;font-size:10.5px;color:#676C7A;
   margin-bottom:2px;letter-spacing:.02em}
 .glass-msg--me .who{color:rgba(37,224,160,.8)}
@@ -259,10 +249,11 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;
 
 .toast{
   position:fixed;left:50%;bottom:106px;z-index:130;
-  margin-left:-9999px;padding:9px 16px;border-radius:999px;
-  font-size:12.5px;background:rgba(18,20,28,.94);
-  border:1px solid rgba(255,255,255,.08);color:#F1F2F6;
-  box-shadow:0 12px 30px -14px #000;opacity:0;visibility:hidden;
+  transform:translateX(-50%);-webkit-transform:translateX(-50%);
+  padding:9px 16px;border-radius:999px;font-size:12.5px;
+  background:rgba(18,20,28,.94);border:1px solid rgba(255,255,255,.08);
+  color:#F1F2F6;box-shadow:0 12px 30px -14px #000;
+  opacity:0;visibility:hidden;
   -webkit-transition:opacity .16s ease;transition:opacity .16s ease;
 }
 .toast.is-on{opacity:1;visibility:visible}
@@ -279,14 +270,12 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;
 .dock__glass{
   position:absolute;left:0;top:0;width:100%;height:100%;
   border-radius:31px;
-  /* 降级底色：老内核无 backdrop-filter 时用较实的玻璃 */
   background:rgba(16,18,26,.86);
   border:1px solid rgba(255,255,255,.10);
   box-shadow:0 18px 40px -18px rgba(0,0,0,.9),
              0 1px 0 rgba(255,255,255,.10) inset,
              0 -1px 0 rgba(0,0,0,.45) inset;
 }
-/* 新内核：真正的磨砂玻璃 */
 @supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){
   .dock__glass{
     background:rgba(255,255,255,.055);
@@ -319,7 +308,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;
 .dock__plus i{left:18px;top:15px;width:16px;height:3.2px;border-radius:2px}
 .dock__plus b{left:24.4px;top:8.8px;width:3.2px;height:16px;border-radius:2px}
 
-/* 透镜：放大镜 + 高光。缩放会放大 backdrop，即真实折射感 */
+/* 透镜：放大镜 + 高光（缩放会放大 backdrop，即真实折射感） */
 .dock__lens{
   position:absolute;left:0;top:6px;width:64px;height:50px;
   border-radius:25px;pointer-events:none;
@@ -553,7 +542,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;
 <script>
 "use strict";
 /* ════════════════ 0. ES5 基础工具 ════════════════ */
-var slice = function (a) { var r = [], i; for (i = 0; i < a.length; i++) r.push(a[i]); return r; };
+function slice(a) { var r = [], i; for (i = 0; i < a.length; i++) r.push(a[i]); return r; }
 function $(s, r) { return (r || document).querySelector(s); }
 function $$(s, r) { return slice((r || document).querySelectorAll(s)); }
 function addClass(e, c) { if (e && e.classList) e.classList.add(c); }
@@ -640,20 +629,54 @@ var DB = {
   save: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 };
 
-/* ════════════════ 1. 加密层（兼容 webkitSubtle）════════════════ */
-function subtle() { return (window.crypto && (crypto.subtle || crypto.webkitSubtle)) || null; }
+/* ════════════════ 1. 加密层（已修复）════════════════
+ * 原问题：deriveKey 用 extractable=false，随后 digestOf 调 exportKey
+ *         必抛 InvalidAccessError → 被误报为「派生失败」。
+ * 现方案：deriveBits 取原始比特 → importKey(extractable=true)。
+ *         既不需要 exportKey，老内核对 deriveBits 的支持也更全。
+ ════════════════════════════════════════════════════════ */
+function subtle() {
+  var c = window.crypto;
+  if (!c) return null;
+  return c.subtle || c.webkitSubtle || null;
+}
 
-var KDF_ITER = 150000;
+var KDF_ITER = 150000;      // 低端机可降到 60000
+var ROOM_ITER = 90000;
 
-function deriveKey(material, salt, iter) {
+/* 错误映射：报错直接给出可执行的原因 */
+function cryptoErr(e) {
+  var n = (e && e.name) || "";
+  var m = (e && e.message) || String(e);
+  if (n === "NotSupportedError" || /not support|unsupported/i.test(m))
+    return "当前内核不支持该算法（PBKDF2 / AES-GCM）";
+  if (n === "InvalidAccessError") return "密钥不可导出（extractable 必须为 true）";
+  if (n === "SecurityError") return "非安全上下文，需要 HTTPS 或 localhost";
+  if (n === "OperationError") return "派生参数不被接受（可降低迭代次数）";
+  if (n === "DataError") return "派生材料格式错误";
+  if (m === "WEB_CRYPTO_MISSING") return "当前环境无 WebCrypto";
+  return n ? n + ": " + m : m;
+}
+
+function deriveRaw(material, salt, iter) {
   var s = subtle();
-  if (!s) return Promise.reject(new Error("WebCrypto 不可用"));
-  return s.importKey("raw", utf8enc(material), { name: "PBKDF2" }, false, ["deriveKey"])
+  if (!s) return Promise.reject(new Error("WEB_CRYPTO_MISSING"));
+  return s.importKey("raw", utf8enc(material), { name: "PBKDF2" }, false, ["deriveBits"])
     .then(function (base) {
-      return s.deriveKey(
-        { name: "PBKDF2", salt: utf8enc(salt), iterations: iter, hash: "SHA-256" },
-        base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+      return s.deriveBits({
+        name: "PBKDF2",
+        salt: utf8enc(salt),
+        iterations: iter,
+        hash: "SHA-256"
+      }, base, 256);
     });
+}
+function importAES(raw) {
+  var s = subtle();
+  return s.importKey("raw", raw, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
+}
+function deriveKey(material, salt, iter) {
+  return deriveRaw(material, salt, iter).then(importAES);
 }
 function digestOf(key) {
   var s = subtle();
@@ -673,8 +696,34 @@ function open(key, box) {
     .then(function (buf) { return utf8dec(new Uint8Array(buf)); });
 }
 function roomKey(id, pass) {
-  return deriveKey("room:" + id + "|" + (pass || ""), "nc-room:" + id, 90000);
+  return deriveKey("room:" + id + "|" + (pass || ""), "nc-room:" + id, ROOM_ITER);
 }
+
+/* 内核能力自检：控制台执行 __ncProbe().then(function(r){console.log(r)}) */
+var _probe = null;
+function probe() {
+  if (_probe) return _probe;
+  var s = subtle(), k = new Uint8Array(32);
+  if (!s) {
+    _probe = Promise.resolve({ crypto: false, pbkdf2: false, gcm: false, ctr: false });
+    return _probe;
+  }
+  var pb = s.importKey("raw", utf8enc("x"), { name: "PBKDF2" }, false, ["deriveBits"])
+    .then(function (base) {
+      return s.deriveBits({ name: "PBKDF2", salt: utf8enc("y"),
+                           iterations: 1000, hash: "SHA-256" }, base, 32)
+        .then(function () { return true; }, function () { return false; });
+    }, function () { return false; });
+  var gcm = s.importKey("raw", k, { name: "AES-GCM" }, true, ["encrypt", "decrypt"])
+    .then(function () { return true; }, function () { return false; });
+  var ctr = s.importKey("raw", k, { name: "AES-CTR" }, true, ["encrypt", "decrypt"])
+    .then(function () { return true; }, function () { return false; });
+  _probe = Promise.all([pb, gcm, ctr]).then(function (r) {
+    return { crypto: true, pbkdf2: r[0], gcm: r[1], ctr: r[2] };
+  });
+  return _probe;
+}
+window.__ncProbe = probe;
 
 /* ════════════════ 2. 演示传输 ════════════════ */
 var REPLIES = [
@@ -730,76 +779,96 @@ var Mock = {
   call: function (path, body) {
     this.init();
     var d = this.db, b = body || {}, me = b.token ? this.who(b.token) : null;
-    var out;
+    var out, i, k, j, list, pub, r, a, m, msgs, burned, mm;
 
     switch (path) {
       case "/register":
         if (d.accounts[b.name]) out = { ok: false, msg: "用户名已存在" };
-        else { d.accounts[b.name] = { verifier: b.verifier, token: uid("t_"), ts: Date.now() };
-               this.save(); out = { ok: true, token: d.accounts[b.name].token }; }
+        else {
+          d.accounts[b.name] = { verifier: b.verifier, token: uid("t_"), ts: Date.now() };
+          this.save();
+          out = { ok: true, token: d.accounts[b.name].token };
+        }
         break;
+
       case "/login":
-        var a = d.accounts[b.name];
+        a = d.accounts[b.name];
         if (!a) out = { ok: false, msg: "账号不存在" };
         else if (a.verifier !== b.verifier) out = { ok: false, msg: "密码错误" };
         else { a.token = uid("t_"); this.save(); out = { ok: true, token: a.token }; }
         break;
+
       case "/me":
         out = me ? { ok: true, name: me } : { ok: false };
         break;
 
       case "/rooms":
-        var list = [], k;
-        for (k in d.rooms) if (d.rooms[k].members[me])
-          list.push({ id: k, name: d.rooms[k].name, mode: d.rooms[k].mode,
-                      n: Object.keys(d.rooms[k].members).length });
+        list = [];
+        for (k in d.rooms) {
+          if (d.rooms[k].members[me])
+            list.push({ id: k, name: d.rooms[k].name, mode: d.rooms[k].mode,
+                        n: Object.keys(d.rooms[k].members).length });
+        }
         out = { ok: !!me, rooms: list };
         break;
 
       case "/room/create": {
         if (!me) { out = { ok: false, msg: "未登录" }; break; }
-        var id = uid("r_");
-        d.rooms[id] = { id: id, name: b.name || "未命名房间", mode: b.mode || "persist",
+        var cid = uid("r_");
+        d.rooms[cid] = {
+          id: cid, name: b.name || "未命名房间", mode: b.mode || "persist",
           pass: b.pass || "", owner: me, members: {}, joinReqs: [],
-          policy: "open", msgs: [], peers: 2, autoReply: true, created: Date.now() };
-        d.rooms[id].members[me] = 1;
-        this.save(); out = { ok: true, id: id };
+          policy: "open", msgs: [], peers: 2, autoReply: true, created: Date.now()
+        };
+        d.rooms[cid].members[me] = 1;
+        this.save();
+        out = { ok: true, id: cid };
         break;
       }
+
       case "/room/join": {
         if (!me) { out = { ok: false, msg: "未登录" }; break; }
-        var r = d.rooms[b.id];
+        r = d.rooms[b.id];
         if (!r) { out = { ok: false, msg: "房间不存在" }; break; }
         if (r.policy === "closed" && r.owner !== me && !r.members[me]) {
           if (r.joinReqs.indexOf(me) < 0) r.joinReqs.push(me);
-          this.save(); out = { ok: false, msg: "已提交加入申请，等待管理员批准" };
+          this.save();
+          out = { ok: false, msg: "已提交加入申请，等待管理员批准" };
           break;
         }
         r.members[me] = 1; this.save();
-        out = { ok: true, room: { id: r.id, name: r.name, mode: r.mode, owner: r.owner,
-          policy: r.policy, members: Object.keys(r.members), n: Object.keys(r.members).length } };
+        out = { ok: true, room: {
+          id: r.id, name: r.name, mode: r.mode, owner: r.owner,
+          policy: r.policy, members: Object.keys(r.members),
+          n: Object.keys(r.members).length } };
         break;
       }
+
       case "/room/leave":
-        var rr = d.rooms[b.id];
-        if (rr) { delete rr.members[me];
-          if (rr.mode === "temp" && Object.keys(rr.members).length <= 1) delete d.rooms[b.id]; }
+        r = d.rooms[b.id];
+        if (r) {
+          delete r.members[me];
+          if (r.mode === "temp" && Object.keys(r.members).length <= 1) delete d.rooms[b.id];
+        }
         this.save(); out = { ok: true };
         break;
 
       case "/send": {
-        var rs = d.rooms[b.roomId];
-        if (!rs || !rs.members[me]) { out = { ok: false }; break; }
-        var m = { id: ++d.mseq, from: me, box: b.box, ts: Date.now(), reads: 0, need: 1 + rs.peers };
-        rs.msgs.push(m); this.save(); this.bump(rs, m); this.reply(rs);
+        r = d.rooms[b.roomId];
+        if (!r || !r.members[me]) { out = { ok: false }; break; }
+        m = { id: ++d.mseq, from: me, box: b.box, ts: Date.now(),
+              reads: 0, need: 1 + r.peers };
+        r.msgs.push(m); this.save(); this.bump(r, m); this.reply(r);
         out = { ok: true, id: m.id };
         break;
       }
+
       case "/poll": {
-        var rp = d.rooms[b.roomId], msgs = [], burned = [], i;
-        if (!rp) { out = { ok: false, msgs: [], burned: [] }; break; }
-        for (i = 0; i < rp.msgs.length; i++) {
-          var mm = rp.msgs[i];
+        r = d.rooms[b.roomId];
+        msgs = []; burned = [];
+        if (!r) { out = { ok: false, msgs: msgs, burned: burned }; break; }
+        for (i = 0; i < r.msgs.length; i++) {
+          mm = r.msgs[i];
           if (mm.id > (b.since || 0) && !mm.burned)
             msgs.push({ id: mm.id, from: mm.from, box: mm.box, ts: mm.ts });
           if (mm.burned && mm.burnedAt > (b.sinceBurn || 0)) burned.push(mm.id);
@@ -807,53 +876,59 @@ var Mock = {
         out = { ok: true, msgs: msgs, burned: burned };
         break;
       }
-      case "/public": {
-        var pub = [], j;
-        for (j in d.rooms) if (d.rooms[j].policy === "open")
-          pub.push({ id: j, name: d.rooms[j].name, mode: d.rooms[j].mode,
-                     n: Object.keys(d.rooms[j].members).length });
+
+      case "/public":
+        pub = [];
+        for (j in d.rooms) {
+          if (d.rooms[j].policy === "open")
+            pub.push({ id: j, name: d.rooms[j].name, mode: d.rooms[j].mode,
+                       n: Object.keys(d.rooms[j].members).length });
+        }
         out = { ok: true, rooms: pub };
         break;
-      }
 
-      case "/admin/state": {
-        var ra = d.rooms[b.roomId];
-        if (!ra || ra.owner !== me) { out = { ok: false, msg: "你不是该房间管理员" }; break; }
-        out = { ok: true, policy: ra.policy, owner: ra.owner,
-                members: Object.keys(ra.members), reqs: ra.joinReqs.slice() };
+      case "/admin/state":
+        r = d.rooms[b.roomId];
+        if (!r || r.owner !== me) { out = { ok: false, msg: "你不是该房间管理员" }; break; }
+        out = { ok: true, policy: r.policy, owner: r.owner,
+                members: Object.keys(r.members), reqs: r.joinReqs.slice() };
         break;
-      }
-      case "/admin/policy": {
-        var rb = d.rooms[b.roomId];
-        if (!rb || rb.owner !== me) { out = { ok: false }; break; }
-        rb.policy = b.open ? "open" : "closed"; this.save();
-        out = { ok: true, policy: rb.policy };
+
+      case "/admin/policy":
+        r = d.rooms[b.roomId];
+        if (!r || r.owner !== me) { out = { ok: false }; break; }
+        r.policy = b.open ? "open" : "closed";
+        this.save(); out = { ok: true, policy: r.policy };
         break;
-      }
-      case "/admin/kick": {
-        var rk = d.rooms[b.roomId];
-        if (!rk || rk.owner !== me) { out = { ok: false }; break; }
-        delete rk.members[b.name]; this.save(); out = { ok: true };
-        break;
-      }
-      case "/admin/decide": {
-        var rd = d.rooms[b.roomId];
-        if (!rd || rd.owner !== me) { out = { ok: false }; break; }
-        rd.joinReqs = rd.joinReqs.filter(function (n) { return n !== b.name; });
-        if (b.ok) rd.members[b.name] = 1;
+
+      case "/admin/kick":
+        r = d.rooms[b.roomId];
+        if (!r || r.owner !== me) { out = { ok: false }; break; }
+        delete r.members[b.name];
         this.save(); out = { ok: true };
         break;
-      }
-      case "/admin/destroy": {
-        var rx = d.rooms[b.roomId];
-        if (!rx || rx.owner !== me) { out = { ok: false, msg: "权限不足" }; break; }
-        delete d.rooms[b.roomId]; this.save(); out = { ok: true };
+
+      case "/admin/decide":
+        r = d.rooms[b.roomId];
+        if (!r || r.owner !== me) { out = { ok: false }; break; }
+        r.joinReqs = r.joinReqs.filter(function (n) { return n !== b.name; });
+        if (b.ok) r.members[b.name] = 1;
+        this.save(); out = { ok: true };
         break;
-      }
+
+      case "/admin/destroy":
+        r = d.rooms[b.roomId];
+        if (!r || r.owner !== me) { out = { ok: false, msg: "权限不足" }; break; }
+        delete d.rooms[b.roomId];
+        this.save(); out = { ok: true };
+        break;
+
       case "/platform/verify":
-        out = (b.pass === d.adminPass) ? { ok: true, token: uid("adm_") }
-                                      : { ok: false, msg: "口令错误" };
+        out = (b.pass === d.adminPass)
+          ? { ok: true, token: uid("adm_") }
+          : { ok: false, msg: "口令错误" };
         break;
+
       default:
         out = { ok: false, msg: "未知接口 " + path };
     }
@@ -901,10 +976,9 @@ function toast(msg, warn) {
   if (!el) return;
   el.textContent = msg;
   el.setAttribute("data-warn", warn ? "1" : "0");
-  el.style.marginLeft = "0";
   addClass(el, "is-on");
   clearTimeout(toastT);
-  toastT = setTimeout(function () { removeClass(el, "is-on"); }, 2400);
+  toastT = setTimeout(function () { removeClass(el, "is-on"); }, 2600);
 }
 function openModal(id) {
   var m = $("#" + id);
@@ -918,12 +992,13 @@ function closeModal(m) { if (m) removeClass(m, "is-open"); }
 
 document.addEventListener("click", function (e) {
   var t = e.target;
-  if (t.getAttribute && t.getAttribute("data-close") !== null) {
+  if (!t || !t.getAttribute) return;
+  if (t.getAttribute("data-close") !== null) {
     var m = t.parentNode;
     while (m && !hasClass(m, "modal")) m = m.parentNode;
     closeModal(m);
   }
-  if (t.getAttribute && t.getAttribute("data-open")) openModal(t.getAttribute("data-open"));
+  if (t.getAttribute("data-open")) openModal(t.getAttribute("data-open"));
   if (hasClass(t, "modal")) closeModal(t);
 });
 document.addEventListener("keydown", function (e) {
@@ -935,7 +1010,7 @@ function bindSeg(sel, onPick) {
   var box = $(sel);
   if (!box) return;
   box.addEventListener("click", function (e) {
-    var b = e.target.tagName === "BUTTON" ? e.target : null;
+    var b = (e.target && e.target.tagName === "BUTTON") ? e.target : null;
     if (!b) return;
     $$("button", box).forEach(function (n) { toggleClass(n, "is-on", n === b); });
     onPick(b.getAttribute("data-v"));
@@ -961,9 +1036,7 @@ function show(key) {
 
 /* ════════════════ 6. 认证 ════════════════ */
 function setBusy(on) {
-  [$("#btnLogin"), $("#btnReg")].forEach(function (b) {
-    if (b) b.disabled = on;
-  });
+  [$("#btnLogin"), $("#btnReg")].forEach(function (b) { if (b) b.disabled = on; });
   var d = $("#netDot");
   if (d) d.style.background = on ? "#676C7A" : "#25E0A0";
 }
@@ -972,13 +1045,21 @@ function auth(mode) {
   var pass = $("#authPass").value || "";
   if (name.length < 2 || name.length > 16) { toast("用户名需 2–16 位", true); return; }
   if (pass.length < 6) { toast("密码至少 6 位", true); return; }
-  if (!subtle()) { toast("当前内核不支持 WebCrypto", true); return; }
+  if (!subtle()) { toast("当前内核无 WebCrypto（需 HTTPS 或 localhost）", true); return; }
   setBusy(true);
   toast("正在本地派生密钥…");
-  deriveKey(pass, "nc-account:" + name, KDF_ITER)
-    .then(function (key) { return digestOf(key); })
-    .then(function (verifier) {
-      return Api.call(mode === "login" ? "/login" : "/register", { name: name, verifier: verifier });
+
+  deriveRaw(pass, "nc-account:" + name, KDF_ITER)
+    .then(function (bits) {
+      var raw = new Uint8Array(bits);
+      // 摘要直接来自原始比特，不再需要 exportKey
+      return subtle().digest("SHA-256", raw).then(function (buf) {
+        return { raw: raw, verifier: hex(new Uint8Array(buf)) };
+      });
+    })
+    .then(function (o) {
+      return Api.call(mode === "login" ? "/login" : "/register",
+                      { name: name, verifier: o.verifier });
     })
     .then(function (res) {
       setBusy(false);
@@ -989,11 +1070,14 @@ function auth(mode) {
       enter();
       toast("欢迎，" + name);
     })
-    .then(null, function (e) { setBusy(false); toast("派生失败：" + (e.message || e), true); });
+    .then(null, function (e) {
+      setBusy(false);
+      toast("派生失败：" + cryptoErr(e), true);
+    });
 }
 function enter() {
   addClass($("#gate"), "is-hidden");
-  if (Dock.inst) { Dock.inst.show(); }
+  if (Dock.inst) Dock.inst.show();
   show("chat");
   var last = DB.load("nc:lastRoom", null);
   if (last && last.id) joinRoom(last.id, last.pass);
@@ -1023,7 +1107,8 @@ function joinRoom(id, pass) {
       $("#feed").innerHTML = "";
       DB.save("nc:lastRoom", { id: id, name: res.room.name, pass: pass || "" });
       return roomKey(id, pass).then(function (k) {
-        App.roomKey = k; setRoomUI(); show("chat");
+        App.roomKey = k;
+        setRoomUI(); show("chat");
         toast("已进入「" + res.room.name + "」");
         return true;
       });
@@ -1056,20 +1141,22 @@ function renderRooms() {
   Api.call("/rooms", { token: App.token }).then(function (res) {
     var box = $("#roomList");
     if (!box) return;
-    var list = (res && res.rooms) || [], html = "";
-    if (!list.length) html = '<div class="glass-empty">还没有房间，点右上角创建一个。</div>';
-    box.innerHTML = html;
+    var list = (res && res.rooms) || [];
+    box.innerHTML = list.length
+      ? "" : '<div class="glass-empty">还没有房间，点右上角创建一个。</div>';
     list.forEach(function (r) {
       var el = document.createElement("div");
       el.className = "glass-item";
-      el.innerHTML = '<div class="glass-item__b">' +
-        '<div class="glass-item__t">' + esc(r.name) + '</div>' +
-        '<div class="glass-item__s mono">' + esc(r.id) + ' · ' +
-        (r.mode === "temp" ? "临时化" : "持久化") + ' · ' + r.n + ' 人</div></div>' +
+      el.innerHTML =
+        '<div class="glass-item__b">' +
+          '<div class="glass-item__t">' + esc(r.name) + '</div>' +
+          '<div class="glass-item__s mono">' + esc(r.id) + ' · ' +
+            (r.mode === "temp" ? "临时化" : "持久化") + ' · ' + r.n + ' 人</div>' +
+        '</div>' +
         '<button class="glass-btn" data-act="copy">复制</button>' +
         '<button class="glass-btn glass-btn--brand" data-act="open">进入</button>';
       el.onclick = function (e) {
-        var b = e.target.tagName === "BUTTON" ? e.target : null;
+        var b = (e.target && e.target.tagName === "BUTTON") ? e.target : null;
         if (!b) return;
         if (b.getAttribute("data-act") === "copy") { copyText(r.id); toast("房间 ID 已复制"); }
         else joinRoom(r.id, "");
@@ -1087,12 +1174,14 @@ function renderPublic() {
     list.forEach(function (r) {
       var el = document.createElement("div");
       el.className = "glass-item";
-      el.innerHTML = '<div class="glass-item__b">' +
-        '<div class="glass-item__t">' + esc(r.name) + '</div>' +
-        '<div class="glass-item__s mono">' + esc(r.id) + ' · ' + r.n + ' 人在场</div></div>' +
+      el.innerHTML =
+        '<div class="glass-item__b">' +
+          '<div class="glass-item__t">' + esc(r.name) + '</div>' +
+          '<div class="glass-item__s mono">' + esc(r.id) + ' · ' + r.n + ' 人在场</div>' +
+        '</div>' +
         '<button class="glass-btn" data-act="go">加入</button>';
       el.onclick = function (e) {
-        if (e.target.tagName !== "BUTTON") return;
+        if (!e.target || e.target.tagName !== "BUTTON") return;
         $("#joinCode").value = r.id;
         joinRoom(r.id, ($("#joinPass").value || "").replace(/^\s+|\s+$/g, ""));
       };
@@ -1149,36 +1238,44 @@ function poll() {
 }
 function pushMsg(m, text) {
   var feed = $("#feed");
-  if (!feed) return;
+  if (!feed) return null;
   var el = document.createElement("div");
   var mine = m.from === App.user;
   el.className = "glass-msg" + (mine ? " glass-msg--me" : "");
   el.setAttribute("data-mid", m.id || "");
-  el.innerHTML = '<span class="who">' + esc(mine ? "我" : m.from) + '</span>' +
+  el.innerHTML =
+    '<span class="who">' + esc(mine ? "我" : m.from) + '</span>' +
     '<span class="txt">' + esc(text) + '</span>' +
     '<span class="ts">' + fmtTime(m.ts || Date.now()) +
-    '<span class="tag">E2E · ' + (m.box ? m.box.length : 0) + 'B</span></span>';
+      '<span class="tag">E2E · ' + (m.box ? m.box.length : 0) + 'B</span></span>';
   feed.appendChild(el);
   setTimeout(function () { feed.scrollTop = feed.scrollHeight; }, 0);
+  return el;
 }
 function send() {
   var ta = $("#msg"), text = (ta.value || "").replace(/^\s+|\s+$/g, "");
   if (!text) return;
   if (!App.room) { toast("先创建或加入一个房间", true); return; }
   ta.value = ""; autoGrow(ta);
+
   seal(App.roomKey, text)
     .then(function (box) {
-      pushMsg({ from: App.user, ts: Date.now(), box: box }, text);
-      return Api.call("/send", { token: App.token, roomId: App.room.id, box: box });
+      // 先乐观渲染，拿到服务端 id 后回填 data-mid，焚毁才能定位到这条消息
+      var el = pushMsg({ from: App.user, ts: Date.now(), box: box }, text);
+      return Api.call("/send", { token: App.token, roomId: App.room.id, box: box })
+        .then(function (res) {
+          if (!res || !res.ok) { toast("发送失败", true); return; }
+          if (res.id > App.since) App.since = res.id;
+          if (el) el.setAttribute("data-mid", res.id);
+        });
     })
-    .then(function (res) {
-      if (!res || !res.ok) toast("发送失败", true);
-      else if (res.id > App.since) App.since = res.id;
-      App.idle = false; schedule();
-    })
+    .then(function () { App.idle = false; schedule(); })
     .then(null, function () { toast("加密失败", true); });
 }
-function autoGrow(el) { el.style.height = "auto"; el.style.height = Math.min(120, el.scrollHeight) + "px"; }
+function autoGrow(el) {
+  el.style.height = "auto";
+  el.style.height = Math.min(120, el.scrollHeight) + "px";
+}
 
 /* ════════════════ 9. 管理面板 ════════════════ */
 function loadAdmin() {
@@ -1190,7 +1287,8 @@ function loadAdmin() {
     var sw = $("#admPolicy");
     sw.setAttribute("data-on", res.policy === "open" ? "1" : "0");
     sw.setAttribute("aria-checked", res.policy === "open" ? "true" : "false");
-    $("#admPolicyText").textContent = res.policy === "open" ? "开放中 · 任何人可加入" : "已关闭 · 需申请";
+    $("#admPolicyText").textContent =
+      res.policy === "open" ? "开放中 · 任何人可加入" : "已关闭 · 需申请";
 
     var mb = $("#admMembers");
     mb.innerHTML = res.members.map(function (n) {
@@ -1203,8 +1301,9 @@ function loadAdmin() {
     }).join("") || '<div class="glass-empty">暂无成员。</div>';
     $$("[data-kick]", mb).forEach(function (b) {
       b.onclick = function () {
-        Api.call("/admin/kick", { token: App.token, roomId: r.id, name: b.getAttribute("data-kick") })
-          .then(function () { toast("已踢出"); loadAdmin(); });
+        Api.call("/admin/kick", {
+          token: App.token, roomId: r.id, name: b.getAttribute("data-kick")
+        }).then(function () { toast("已踢出"); loadAdmin(); });
       };
     });
 
@@ -1218,16 +1317,16 @@ function loadAdmin() {
     }).join("") : '<div class="glass-empty">暂无待处理申请。</div>';
     $$("[data-ok]", rb).forEach(function (b) {
       b.onclick = function () {
-        Api.call("/admin/decide", { token: App.token, roomId: r.id,
-                                   name: b.getAttribute("data-ok"), ok: true })
-          .then(function () { toast("已批准"); loadAdmin(); });
+        Api.call("/admin/decide", {
+          token: App.token, roomId: r.id, name: b.getAttribute("data-ok"), ok: true
+        }).then(function () { toast("已批准"); loadAdmin(); });
       };
     });
     $$("[data-no]", rb).forEach(function (b) {
       b.onclick = function () {
-        Api.call("/admin/decide", { token: App.token, roomId: r.id,
-                                   name: b.getAttribute("data-no"), ok: false })
-          .then(function () { toast("已拒绝"); loadAdmin(); });
+        Api.call("/admin/decide", {
+          token: App.token, roomId: r.id, name: b.getAttribute("data-no"), ok: false
+        }).then(function () { toast("已拒绝"); loadAdmin(); });
       };
     });
   });
@@ -1239,7 +1338,7 @@ var Dock = (function () {
   var LABELS = ["会话", "房间", "", "发现", "我的"];
   var GREEN = "#25E0A0";
   var FONT = "'PingFang SC','Microsoft YaHei',sans-serif";
-  var LENS_BASE_W = 64, LENS_BASE_H = 50, LENS_TOP = 6;
+  var LENS_BASE_W = 64, LENS_BASE_H = 50;
 
   var DEF = { selW: 64, selH: 50, lensW: 96, lensH: 84,
     followStiff: 180, followDamp: .90, stiff: 48, damp: .82,
@@ -1247,7 +1346,7 @@ var Dock = (function () {
     velDecay: 9, stretch: .00034, maxW: 380, bottom: 22, height: 62 };
   var RM = { followDamp: 1, stiff: 90, damp: 1, lensDamp: 1, stretch: 0 };
 
-  /* 背景：Canvas 2D 绘制一次（非 WebGL） */
+  /* 背景：Canvas 2D 绘制一次 */
   function makeBG(w, h) {
     var cv = document.createElement("canvas");
     cv.width = w; cv.height = h;
@@ -1277,7 +1376,7 @@ var Dock = (function () {
     return cv;
   }
 
-  /* 图标：原生路径命令，不使用 Path2D */
+  /* 图标：原生路径命令，不用 Path2D */
   function drawIcon(c, i, cx, cy, col, lw) {
     c.save();
     c.beginPath();
@@ -1326,14 +1425,15 @@ var Dock = (function () {
              x0: (vw - w) / 2, cy: vh - DEF.bottom - DEF.height / 2 };
   }
 
-  /* ── 挂载 ── */
   var api = { inst: null };
   api.mount = function (opts) {
     var o = opts || {};
     var vw = Math.max(240, window.innerWidth), vh = Math.max(320, window.innerHeight);
     var dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
     var reduce = false;
-    try { reduce = !!(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches); } catch (e) {}
+    try {
+      reduce = !!(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches);
+    } catch (e) {}
     var P = reduce ? RM : DEF;
 
     var bg = makeBG(640, 640);
@@ -1356,8 +1456,8 @@ var Dock = (function () {
     var slots = document.createElement("div");
     slots.className = "dock__slots";
 
-    var cvs = [];   // [ [offCanvas, onCanvas], ... ]
-    for (var s = 0; s < SLOTS; s++) {
+    var cvs = [], s;
+    for (s = 0; s < SLOTS; s++) {
       var slot = document.createElement("div");
       slot.className = "dock__slot";
       if (s === PLUS) {
@@ -1388,11 +1488,9 @@ var Dock = (function () {
     dock.appendChild(glass);
     document.body.appendChild(dock);
 
-    /* 状态 */
     var S = { idx: 0, x: 0, v: 0, amt: 0, amtV: 0, down: false,
               fx: 0, vel: 0, drag: false, lx: 0, sw: [1, 0, 0, 0, 0] };
     var L = null, raf = 0, prev = 0, slotW = 0;
-    var blurCap = false;
 
     function geometry() {
       L = layout(vw, vh);
@@ -1401,6 +1499,7 @@ var Dock = (function () {
       S.x = L.x0 + L.slotW * (S.idx + .5);
     }
     function slotCenter(i) { return L.x0 + L.slotW * (i + .5); }
+
     function redrawIcons() {
       if (Math.abs(slotW - L.slotW) < .5) return;
       slotW = L.slotW;
@@ -1417,14 +1516,10 @@ var Dock = (function () {
 
     function emit(i) {
       var key = (o.keys || ["chat", "rooms", "create", "discover", "me"])[i];
-      if (i === PLUS) {
-        if (typeof o.onCreate === "function") o.onCreate();
-        return;
-      }
+      if (i === PLUS) { if (typeof o.onCreate === "function") o.onCreate(); return; }
       if (typeof o.onSelect === "function") o.onSelect(key, i);
     }
 
-    /* ── 弹簧 ── */
     function step(dt) {
       var lo = L.x0 + P.lensW * .32, hi = L.x0 + L.w - P.lensW * .32;
       var tx = slotCenter(S.idx);
@@ -1440,6 +1535,7 @@ var Dock = (function () {
         for (i = 0; i < n; i++) { S.v += (-k2 * (S.x - tx) - c2 * S.v) * h; S.x += S.v * h; }
         S.vel *= Math.exp(-dt * P.velDecay);
       }
+
       var ta = S.down ? 1 : 0;
       var ka = ta ? P.lensInK : P.lensOutK;
       var ca = 2 * P.lensDamp * Math.sqrt(ka);
@@ -1482,10 +1578,15 @@ var Dock = (function () {
     }
     function wake() { if (raf) return; prev = 0; raf = requestAnimationFrame(tick); }
 
-    /* ── 统一指针（PointerEvent → mouse/touch 回落）── */
     function localX(clientX) {
       var r = dock.getBoundingClientRect();
       return (clientX - r.left) * (L.w / (r.width || 1));
+    }
+    function updateGlow(clientX, clientY) {
+      var r = dock.getBoundingClientRect();
+      var x = clientX - r.left, y = clientY - r.top;
+      glow.style.background = "radial-gradient(circle at " + x.toFixed(1) + "px " +
+        y.toFixed(1) + "px,rgba(255,255,255,.20),rgba(255,255,255,0) 55%)";
     }
     function onDown(clientX, clientY, ev) {
       var r = dock.getBoundingClientRect();
@@ -1520,12 +1621,6 @@ var Dock = (function () {
       removeClass(glow, "is-on");
       emit(best);
       wake();
-    }
-    function updateGlow(clientX, clientY) {
-      var r = dock.getBoundingClientRect();
-      var x = clientX - r.left, y = clientY - r.top;
-      glow.style.background = "radial-gradient(circle at " + x.toFixed(1) + "px " + y.toFixed(1) +
-                              "px,rgba(255,255,255,.20),rgba(255,255,255,0) 55%)";
     }
 
     if (window.PointerEvent) {
@@ -1565,13 +1660,12 @@ var Dock = (function () {
       e.preventDefault();
       i = ((i % SLOTS) + SLOTS) % SLOTS;
       while (i === PLUS) i = (i + dir + SLOTS) % SLOTS;
-      S.idx = i; S.v = 0; emit(i); wake();
+      S.idx = i; S.v = 0;
+      emit(i); wake();
     });
 
-    /* 初始化 */
     geometry();
     slotW = 0; redrawIcons();
-    dock.style.width = L.w + "px";
     S.x = slotCenter(0);
     apply();
     wake();
@@ -1588,10 +1682,8 @@ var Dock = (function () {
     });
 
     document.addEventListener("visibilitychange", function () {
-      if (document.hidden) {
-        if (raf) cancelAnimationFrame(raf);
-        raf = 0; prev = 0;
-      } else wake();
+      if (document.hidden) { if (raf) cancelAnimationFrame(raf); raf = 0; prev = 0; }
+      else wake();
     });
 
     api.inst = {
@@ -1614,11 +1706,13 @@ var Dock = (function () {
 function wire() {
   $("#btnLogin").onclick = function () { auth("login"); };
   $("#btnReg").onclick = function () { auth("register"); };
-  $("#authPass").onkeydown = function (e) { if (e.key === "Enter" || e.keyCode === 13) auth("login"); };
+  $("#authPass").onkeydown = function (e) {
+    if (e.key === "Enter" || e.keyCode === 13) auth("login");
+  };
 
   $("#btnSend").onclick = send;
   var ta = $("#msg");
-  ta.oninput = autoGrow(ta);
+  ta.oninput = function () { autoGrow(ta); };
   ta.onkeydown = function (e) {
     if ((e.key === "Enter" || e.keyCode === 13) && !e.shiftKey) { e.preventDefault(); send(); }
   };
@@ -1653,9 +1747,8 @@ function wire() {
   };
 
   $("#btnAdmin").onclick = function () { openModal("mAdmin"); loadAdmin(); };
-  bindSeg("#admTabs", function () {});
   $("#admTabs").onclick = function (e) {
-    var b = e.target.tagName === "BUTTON" ? e.target : null;
+    var b = (e.target && e.target.tagName === "BUTTON") ? e.target : null;
     if (!b) return;
     $$("#admTabs button").forEach(function (n) { toggleClass(n, "is-on", n === b); });
     $$(".tabpane").forEach(function (p) {
@@ -1725,13 +1818,11 @@ function wire() {
     toast("已退出登录");
   };
 
-  /* 导航 */
   Dock.inst = Dock.mount({
     onSelect: function (key) { show(key); },
     onCreate: function () { if (App.token) openModal("mCreate"); }
   });
 
-  /* 可见性：隐藏即暂停轮询 */
   document.addEventListener("visibilitychange", function () {
     App.hidden = !!document.hidden;
     if (App.hidden) clearTimeout(App.timer); else schedule();
@@ -1746,14 +1837,24 @@ function wire() {
 function boot() {
   if (!subtle()) {
     var w = document.createElement("div");
-    w.className = "glass-hint";
-    w.style.cssText = "position:fixed;left:0;right:0;bottom:0;padding:12px;text-align:center;color:#FFD5D5";
-    w.textContent = "当前内核不支持 WebCrypto，无法进行端到端加密。";
+    w.style.cssText = "position:fixed;left:0;right:0;bottom:0;padding:14px;" +
+      "text-align:center;color:#FFD5D5;background:rgba(60,10,10,.92);z-index:200;font-size:12px";
+    w.textContent = "当前环境无 WebCrypto：需 HTTPS / localhost / file://，或更换较新内核。";
     document.body.appendChild(w);
     return;
   }
+
+  probe().then(function (r) {
+    try { console.log("[NodeCrypt] 内核能力", JSON.stringify(r)); } catch (e) {}
+    if (r && r.gcm === false)
+      toast("当前内核缺少 AES-GCM，消息加解密需要降级方案", true);
+    if (r && r.pbkdf2 === false)
+      toast("当前内核缺少 PBKDF2，无法派生密钥", true);
+  });
+
   wire();
   if (Dock.inst) Dock.inst.hide();
+
   restore().then(function (ok) {
     if (!ok) removeClass($("#gate"), "is-hidden");
   });
