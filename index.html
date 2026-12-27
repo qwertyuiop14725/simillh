@@ -967,13 +967,17 @@ function markSkip(id){
 }
 
 // ---------- 网络 ----------
-function api(action,data){
+function api(action,data,retried){
   return new Promise(function(res,rej){
     var x=new XMLHttpRequest();x.open('POST','/api/chat',true);x.setRequestHeader('Content-Type','application/json');x.timeout=30000;
     x.onreadystatechange=function(){if(x.readyState!==4)return;var j;try{j=JSON.parse(x.responseText||'{}');}catch(e){return rej(new Error('BAD_JSON'));}j.status=x.status;res(j);};
     x.onerror=function(){rej(new Error('NET'));};x.ontimeout=function(){rej(new Error('TIMEOUT'));};
     data.action=action;if(ST.token&&!data.token)data.token=ST.token;
     x.send(JSON.stringify(data));
+  }).then(function(j){
+    /* 服务端检测到表被外部删除后会重置 schema 缓存，这里自动重发一次（只重试一次） */
+    if(j&&j.error==='DB_SCHEMA_RETRY'&&!retried)return api(action,data,true);
+    return j;
   });
 }
 function md5(input){
