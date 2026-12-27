@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, name TEXT UNIQUE, pwd T
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, acc TEXT, created_at INTEGER, expires_at INTEGER);
 CREATE TABLE IF NOT EXISTS admin_sessions(token TEXT PRIMARY KEY, created_at INTEGER, expires_at INTEGER);
 CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, created_at INTEGER, last_seen INTEGER, sealed INTEGER DEFAULT 1, epoch INTEGER DEFAULT 1, epoch_bundle TEXT, need_rotate INTEGER DEFAULT 0, persistent INTEGER DEFAULT 0, approval INTEGER DEFAULT 1, owner_acc TEXT, had_multi INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS members(id TEXT PRIMARY KEY, room_id TEXT, name TEXT, joined_at INTEGER, last_seen INTEGER, is_owner INTEGER DEFAULT 0, ecdh_pub TEXT, sign_pub TEXT, bind TEXT, account TEXT, max_n INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS members(id TEXT PRIMARY KEY, room_id TEXT, name TEXT, joined_at INTEGER, last_seen INTEGER, is_owner INTEGER DEFAULT 0, ecdh_pub TEXT, sign_pub TEXT, bind TEXT, account TEXT, max_n INTEGER DEFAULT 0, join_epoch INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, room_id TEXT, sender TEXT, epoch INTEGER, kind TEXT, body TEXT, created_at INTEGER, expires_at INTEGER, burn INTEGER DEFAULT 0, recipients TEXT, seq INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS reads(message_id TEXT, member_id TEXT, PRIMARY KEY(message_id, member_id));
 CREATE TABLE IF NOT EXISTS limits(k TEXT PRIMARY KEY, n INTEGER, ts INTEGER, locked INTEGER DEFAULT 0);
@@ -81,7 +81,7 @@ CREATE INDEX IF NOT EXISTS idx_ra_acc ON room_accounts(account);
 
 const COLS = [
   ['rooms','persistent','INTEGER DEFAULT 0'], ['rooms','approval','INTEGER DEFAULT 1'], ['rooms','owner_acc','TEXT'], ['rooms','had_multi','INTEGER DEFAULT 0'],
-  ['members','bind','TEXT'], ['members','account','TEXT'], ['members','max_n','INTEGER DEFAULT 0'],
+  ['members','bind','TEXT'], ['members','account','TEXT'], ['members','max_n','INTEGER DEFAULT 0'], ['members','join_epoch','INTEGER DEFAULT 1'],
   ['messages','seq','INTEGER DEFAULT 0']
 ];
 let ready = false;
@@ -365,8 +365,9 @@ export async function onRequest(context) {
       }
       if (!ex) {
         const owner = await isAdmin(db, r, acc);
-        await db.prepare('INSERT OR IGNORE INTO members(id,room_id,name,joined_at,last_seen,is_owner,ecdh_pub,sign_pub,bind,account,max_n) VALUES (?,?,?,?,?,?,?,?,?,?,0)')
-          .bind(mid, code, String(b.name || ''), now, now, owner ? 1 : 0, String(b.ecdhPub || ''), String(b.signPub || ''), String(b.bind || ''), acc.id).run();
+        const joinEpoch = owner ? Number(r.epoch) : Number(r.epoch) + 1;
+        await db.prepare('INSERT OR IGNORE INTO members(id,room_id,name,joined_at,last_seen,is_owner,ecdh_pub,sign_pub,bind,account,max_n,join_epoch) VALUES (?,?,?,?,?,?,?,?,?,?,0,?)')
+          .bind(mid, code, String(b.name || ''), now, now, owner ? 1 : 0, String(b.ecdhPub || ''), String(b.signPub || ''), String(b.bind || ''), acc.id, joinEpoch).run();
         await db.prepare('UPDATE rooms SET need_rotate=1 WHERE id=?').bind(code).run();
         await db.prepare('INSERT OR IGNORE INTO room_accounts(room_id,account,joined_at) VALUES (?,?,?)').bind(code, acc.id, now).run();
         const cc = await db.prepare('SELECT COUNT(*) AS n FROM members WHERE room_id=? AND last_seen>=?').bind(code, now - ACTIVE_MS).first();
@@ -376,7 +377,7 @@ export async function onRequest(context) {
           .bind(String(b.name || ''), now, String(b.ecdhPub || ''), String(b.signPub || ''), String(b.bind || ''), acc.id, mid, code).run();
       }
       const m = await memberOf(db, code, mid);
-      return ok({ code: code, epoch: r.epoch, bundle: parse(r.epoch_bundle), needRotate: true,
+      return ok({ code: code, epoch: r.epoch, joinEpoch: Number(m.join_epoch || 1), bundle: parse(r.epoch_bundle), needRotate: true,
         owner: !!m.is_owner, admin: await isAdmin(db, r, acc), persistent: !!r.persistent, approval: !!r.approval, now: now });
     }
     if (action === 'requests' || action === 'approve' || action === 'deny' || action === 'toggleApproval' || action === 'kick' || action === 'destroy' || action === 'msgdel') {
@@ -393,8 +394,8 @@ export async function onRequest(context) {
         const q = await db.prepare('SELECT * FROM requests WHERE id=? AND room_id=? AND status=0').bind(String(b.rid || ''), code).first();
         if (!q) return fail('NO_REQUEST', 404);
         await db.batch([
-          db.prepare('INSERT OR IGNORE INTO members(id,room_id,name,joined_at,last_seen,is_owner,ecdh_pub,sign_pub,bind,account,max_n) VALUES (?,?,?,?,?,0,?,?,?,?,0)')
-            .bind(q.mid, code, q.name, now, now, q.ecdh_pub, q.sign_pub, q.bind, q.account),
+          db.prepare('INSERT OR IGNORE INTO members(id,room_id,name,joined_at,last_seen,is_owner,ecdh_pub,sign_pub,bind,account,max_n,join_epoch) VALUES (?,?,?,?,?,0,?,?,?,?,0,?)')
+            .bind(q.mid, code, q.name, now, now, q.ecdh_pub, q.sign_pub, q.bind, q.account, Number(r.epoch) + 1),
           db.prepare('INSERT OR IGNORE INTO room_accounts(room_id,account,joined_at) VALUES (?,?,?)').bind(code, q.account, now),
           db.prepare('DELETE FROM requests WHERE id=?').bind(q.id),
           db.prepare('UPDATE rooms SET need_rotate=1 WHERE id=?').bind(code)
@@ -470,7 +471,7 @@ export async function onRequest(context) {
       const reqs = (await isAdmin(db, r, acc))
         ? (await db.prepare('SELECT id,mid,name,account,ecdh_pub,sign_pub,bind,created_at FROM requests WHERE room_id=? AND status=0 ORDER BY created_at ASC').bind(code).all()).results
         : [];
-      return ok({ now: now, epoch: r.epoch, bundle: parse(r.epoch_bundle), needRotate: !!r.need_rotate,
+      return ok({ now: now, epoch: r.epoch, joinEpoch: Number(mem.join_epoch || 1), bundle: parse(r.epoch_bundle), needRotate: !!r.need_rotate,
         members: mr.results, messages: out, requests: reqs,
         admin: await isAdmin(db, r, acc), approval: !!r.approval, persistent: !!r.persistent });
     }
